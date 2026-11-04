@@ -106,6 +106,7 @@ class Fetcher:
 
         self._config_cache: dict = {}
         self._sources_cache: dict = {}
+        self._copied: set = set()  # (name, folder) recipes refreshed from CCI this run
         self.pins: dict = {}
         for pin in (args.pin or []):
             if "=" in pin:
@@ -127,12 +128,11 @@ class Fetcher:
     def _versions_with_sources(self, name, folder):
         key = (name, folder)
         if key not in self._sources_cache:
-            local = self.recipes_dir / name / folder / "conandata.yml"
-            if local.exists():
-                self._sources_cache[key] = _parse_conandata_sources(local.read_text())
-            else:
-                text = self._cci_read_optional(f"recipes/{name}/{folder}/conandata.yml")
-                self._sources_cache[key] = _parse_conandata_sources(text) if text else None
+            # Read from CCI, not from a copy in recipes_dir: a copy left over
+            # from an earlier run against an older CCI checkout may lack
+            # versions the current checkout has.
+            text = self._cci_read_optional(f"recipes/{name}/{folder}/conandata.yml")
+            self._sources_cache[key] = _parse_conandata_sources(text) if text else None
         return self._sources_cache[key]
 
     # -- version picking -----------------------------------------------------
@@ -171,10 +171,17 @@ class Fetcher:
         if folder is None:
             folder = self._auto_folder(name, version)
         dest = self.recipes_dir / name / folder
-        if not dest.exists():
+        # Refresh once per run rather than only when missing: a copy left over
+        # from an earlier run against an older CCI checkout would otherwise be
+        # kept, and versions it doesn't know (e.g. gtest/1.18.0 added to CCI
+        # after gtest/1.17.0 was first fetched) would silently get no sources.
+        if (name, folder) not in self._copied:
             src = self.cci_path / "recipes" / name / folder
             if not src.exists():
                 sys.exit(f"ERROR: Recipe not found in CCI clone: {src}")
+            if dest.exists():
+                shutil.rmtree(dest)
+            self._copied.add((name, folder))
             shutil.copytree(
                 src, dest,
                 ignore=shutil.ignore_patterns("test_package", "test_v1_package"),
@@ -239,7 +246,10 @@ class Fetcher:
             conandata = yaml.safe_load(conandata_path.read_text())
             sources = conandata.get("sources", {})
             if version not in sources:
-                continue
+                sys.exit(
+                    f"ERROR: {name}/{version} has no sources entry in {conandata_path}.\n"
+                    f"  Available: {sorted(sources.keys())}"
+                )
 
             entries: list[dict] = []
 
