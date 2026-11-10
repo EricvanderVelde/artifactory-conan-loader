@@ -43,6 +43,7 @@ pip install pyyaml
 packages.yml              # packages to provision (edit this)
 renovate.json             # Renovate config: checks packages.yml for newer versions
 renovate-airgap.js        # same, but looks versions up in the local CCI clone (air-gapped side)
+.gitlab-ci.yml            # pipeline for the air-gapped GitLab: fetch, deploy, test, Renovate
 profiles/
   linux-x86_64-gcc-cxx17  # default Conan build profile
 scripts/
@@ -454,6 +455,42 @@ Or run the build script directly:
 ```bash
 bash test_project/build.sh
 ```
+
+---
+
+## GitLab CI
+
+[`.gitlab-ci.yml`](.gitlab-ci.yml) is meant for the GitLab in the air-gapped
+network.  Define these CI/CD variables (Settings → CI/CD → Variables):
+
+| Variable | Contents |
+|---|---|
+| `ARTIFACTORY_URL` | e.g. `https://artifactory.example/artifactory` |
+| `ARTIFACTORY_USER`, `ARTIFACTORY_PASSWORD` | protected; the password also masked (an access token works too) |
+| `CCI_GIT_URL` | internal git mirror of conan-center-index (`CCI_REF` picks the branch or tag, default `master`) |
+| `BUILD_IMAGE` | image with the profile's compiler (gcc 15), CMake, Python 3 + PyYAML, Conan 2, git, curl |
+| `RENOVATE_IMAGE` | e.g. `<registry>/renovate/renovate:41` |
+
+The pipeline follows the steps above:
+
+1. **fetch** runs on every change to `packages.yml`, `profiles/` or
+   `scripts/`.  Its artifact is the bundle without sources, plus
+   `cci-commit.txt` recording the conan-center-index commit it was resolved
+   against; the job log ends with the "Newer versions" report.
+2. **Download (by hand)**: take that artifact to the connected side, run
+   `python3 bundle/download_sources.py`, and bring the complete bundle back
+   as one `bundle.tar.gz` with `bundle/` as its top-level folder — e.g. into
+   a generic repository in Artifactory.
+3. **deploy** runs when you start the pipeline (Build → Pipelines → Run
+   pipeline) with `BUNDLE_URL` set to that tarball: one job per profile (list
+   them in the job's `parallel: matrix`).  Each job has a 3-hour timeout —
+   lower it if your runners allow less — and is retried after a timeout,
+   continuing where it stopped.
+4. **test** then builds and runs `test_project/` against Artifactory.
+
+A pipeline schedule (Build → Pipeline schedules) runs the **renovate** job:
+it lists the `packages.yml` entries that can be upgraded with the
+conan-center-index snapshot, and shows as a warning when there are any.
 
 ---
 

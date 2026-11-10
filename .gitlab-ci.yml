@@ -1,0 +1,150 @@
+# .gitlab-ci.yml — for the GitLab in the air-gapped network.
+#
+# Flow (see README, "GitLab CI"):
+#
+#   1. fetch     On every change to packages.yml, profiles/ or scripts/:
+#                resolves the dependency graph against the conan-center-index
+#                snapshot and keeps the bundle *without sources* as a job
+#                artifact (recipes, manifest.yml, download_sources.{json,py},
+#                cci-commit.txt).
+#   2. (manual)  Take that artifact to the connected side, run
+#                `python3 bundle/download_sources.py` there, and bring the
+#                complete bundle back as one bundle.tar.gz (top-level folder
+#                bundle/), e.g. into a generic repository in Artifactory.
+#   3. deploy    Run the pipeline (Build → Pipelines → Run pipeline) with
+#                BUNDLE_URL pointing at that bundle.tar.gz: uploads the
+#                sources, then builds and uploads the packages, one job per
+#                profile. Resumable: a job stopped by its timeout is retried
+#                and continues where it stopped.
+#   4. renovate  Scheduled: reports which packages.yml entries can be upgraded
+#                with the conan-center-index snapshot (job shows a warning).
+#
+# CI/CD variables to define (Settings → CI/CD → Variables):
+#   ARTIFACTORY_URL        e.g. https://artifactory.example/artifactory
+#   ARTIFACTORY_USER       protected
+#   ARTIFACTORY_PASSWORD   protected + masked (an access token works too)
+#   CCI_GIT_URL            internal git mirror of conan-center-index
+#   BUILD_IMAGE            image with the profile's compiler (gcc 15), cmake,
+#                          python3 + pyyaml, Conan 2 (tested with 2.34), git, curl
+#   RENOVATE_IMAGE         e.g. <registry>/renovate/renovate:41
+
+stages: [check, fetch, deploy, test]
+
+variables:
+  CCI_PATH: bundle/conan-center-index    # fetch.py and renovate-airgap.js read this
+  CCI_REF: master                        # branch or tag of the CCI mirror to use
+  CONAN_REMOTE_NAME: artifactory
+  CONAN_HOME: $CI_PROJECT_DIR/.conan2    # fresh Conan cache per job
+  # Conan logs in to the remote named "artifactory" with these when needed.
+  CONAN_LOGIN_USERNAME_ARTIFACTORY: $ARTIFACTORY_USER
+  CONAN_PASSWORD_ARTIFACTORY: $ARTIFACTORY_PASSWORD
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# The conan-center-index snapshot, cloned to where fetch.py and Renovate
+# expect it (inside the checkout: Renovate only reads files in there).
+.cci-snapshot:
+  before_script:
+    - git clone --quiet --depth=1 --branch "$CCI_REF" "$CCI_GIT_URL" "$CCI_PATH"
+    - echo "conan-center-index $(git -C "$CCI_PATH" log -1 --format='%h %cd')"
+
+# Conan remote for Artifactory in the job's fresh Conan cache.
+.conan-remote:
+  before_script:
+    - conan remote remove conancenter || true
+    - conan remote add --force "$CONAN_REMOTE_NAME" "$ARTIFACTORY_URL/api/conan/conan-local"
+
+renovate:
+  stage: check
+  image:
+    name: $RENOVATE_IMAGE
+    entrypoint: [""]
+  extends: .cci-snapshot
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  variables:
+    RENOVATE_CONFIG_FILE: $CI_PROJECT_DIR/renovate-airgap.js
+    LOG_LEVEL: warn
+  script:
+    - renovate --platform=local --dry-run=lookup --onboarding=false --require-config=ignored
+        --report-type=file --report-path=renovate-report.json
+    # One line per possible upgrade; exit 3 (shown as a warning) if there are any.
+    - |
+      node -e '
+        const report = require(process.argv[1]);
+        let n = 0;
+        for (const repo of Object.values(report.repositories))
+          for (const files of Object.values(repo.packageFiles))
+            for (const file of files)
+              for (const dep of file.deps)
+                if ((dep.updates || []).length) {
+                  n++;
+                  console.log(`${file.packageFile}: ${dep.depName} ${dep.currentValue} -> ` +
+                    dep.updates.map(u => `${u.newValue} (${u.updateType})`).join(", "));
+                }
+        if (!n) console.log("Everything in packages.yml is up to date with this CCI snapshot.");
+        process.exit(n ? 3 : 0);
+      ' "$CI_PROJECT_DIR/renovate-report.json"
+  allow_failure:
+    exit_codes: [3]
+  artifacts:
+    paths: [renovate-report.json]
+    when: always
+    expire_in: 30 days
+
+fetch:
+  stage: fetch
+  image: $BUILD_IMAGE
+  extends: .cci-snapshot
+  rules:
+    - if: $BUNDLE_URL                    # deploy pipelines don't fetch
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: [packages.yml, profiles/**/*, scripts/**/*]
+    - if: $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web"
+  script:
+    # Resolves for every profile under profiles/; ends with the
+    # "Newer versions in conan-center-index" report.
+    - python3 scripts/fetch.py --packages-file packages.yml --output-dir bundle
+    - git -C "$CCI_PATH" rev-parse HEAD > bundle/cci-commit.txt
+  artifacts:
+    name: bundle-request-$CI_COMMIT_SHORT_SHA
+    paths: [bundle/]
+    exclude: [bundle/conan-center-index/**/*]
+    expire_in: 90 days
+
+deploy:
+  stage: deploy
+  image: $BUILD_IMAGE
+  extends: .conan-remote
+  rules:
+    - if: $BUNDLE_URL
+  parallel:
+    matrix:
+      - PROFILE: [linux-x86_64-gcc-cxx17]   # one job per profile under profiles/
+  # Must fit within the runner's maximum timeout. A timed-out job is retried
+  # and continues where it stopped (every binary is uploaded once built).
+  timeout: 3h
+  retry:
+    max: 2
+    when: [job_execution_timeout, stuck_or_timeout_failure, runner_system_failure]
+  script:
+    - curl -fsSL -u "$ARTIFACTORY_USER:$ARTIFACTORY_PASSWORD" "$BUNDLE_URL" | tar -xz
+    - test -f bundle/manifest.yml
+    - python3 scripts/deploy.py --bundle-dir bundle --profile "$PROFILE"
+
+test:
+  stage: test
+  image: $BUILD_IMAGE
+  extends: .conan-remote
+  rules:
+    - if: $BUNDLE_URL
+  needs: [deploy]
+  script:
+    # Builds and runs test_project/ (protobuf) against the packages in Artifactory.
+    - bash test_project/build.sh
