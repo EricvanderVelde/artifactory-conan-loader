@@ -532,6 +532,8 @@ class Fetcher:
 
 
 def main():
+    # Line-buffer our own output so progress shows up promptly in CI logs.
+    sys.stdout.reconfigure(line_buffering=True)
     p = argparse.ArgumentParser(
         description="Phase 1: Resolve packages and generate a source download script",
         formatter_class=argparse.RawDescriptionHelpFormatter,

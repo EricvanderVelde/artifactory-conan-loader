@@ -197,22 +197,30 @@ What the script does:
 3. Patches each `conandata.yml` in-place to replace upstream URLs with
    Artifactory URLs.
 4. Exports every bundled recipe (`conan export`) to the local Conan cache.
-5. For each profile and each `packages.yml` entry, lets Conan build that
-   entry's whole dependency graph:
-   - `conan graph info` first: if Artifactory already has every binary the
-     graph needs, the entry is skipped without downloading anything.
-   - Otherwise `conan install --requires=<entry> --build=missing -r <remote>`
-     downloads the binaries Artifactory has and builds the rest — including
-     dependencies whose options a consumer changes (e.g. `lightpcapng` with
-     `shared=True` needs a shared `zlib`) and build tools.
-   - `conan upload` then uploads every recipe in the graph and every binary
-     that was built or was only in the local cache (selected with
-     `conan list --graph`); anything Artifactory already has is skipped.
+5. For each profile and each `packages.yml` entry, builds that entry's whole
+   dependency graph, one package at a time:
+   - `conan graph build-order --build=missing -r <remote>` lists every binary
+     the graph needs, dependencies first, with the exact arguments to build
+     each one — including dependencies whose options a consumer changes
+     (e.g. `lightpcapng` with `shared=True` needs a shared `zlib`) and build
+     tools.  If Artifactory already has them all, the entry is skipped
+     without downloading anything.
+   - Each missing binary is built on its own (`conan install` with those
+     arguments) and **uploaded straight away**.
+   - Binaries that are only in the local Conan cache are uploaded too; anything
+     Artifactory already has is skipped.
 
 Artifactory ends up with exactly the binaries the `packages.yml` entries
 need, per profile.  A dependency is only built with the options its
 consumers ask for — if you also need, say, a default static `zlib` on its
 own, list `zlib` in `packages.yml`.
+
+Because every binary is uploaded as soon as it is built, deploy can be
+interrupted at any point — e.g. by a CI job timeout — and simply run again:
+it loses at most the package that was being built, and the next run starts
+with what is still missing.  In GitLab CI, give the job a `timeout:` that
+fits within the runner's maximum and a `retry:`, or run it again until it
+reports nothing to build.
 
 Step 5 (the actual Conan package upload) authenticates via the Conan remote
 you already configured and logged in to in Step 0 — it needs no credentials

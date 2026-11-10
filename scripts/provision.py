@@ -7,7 +7,6 @@ Not intended to be run directly — import from fetch.py or deploy.py.
 
 import base64
 import hashlib
-import json
 import platform
 import re
 import subprocess
@@ -149,27 +148,6 @@ def art_upload(local_path, target_url, user, password, sha256=None, sha1=None, m
 # ---------------------------------------------------------------------------
 # Conan CLI helpers
 # ---------------------------------------------------------------------------
-
-def conan_json(cmd):
-    """Run a conan subcommand and parse its --format=json output, or None on any failure.
-
-    A non-zero exit or unparseable output means the check itself is broken
-    (bad conan install, malformed args, remote unreachable at the transport
-    level) rather than a normal "not found", so it's worth a warning — unlike
-    a valid JSON response reporting "not found", which conan itself uses as
-    its routine way of saying a recipe/package doesn't exist yet.
-    """
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        print(f"  WARNING: `{' '.join(cmd)}` failed (exit {result.returncode}): "
-              f"{result.stderr.strip()[:200]}")
-        return None
-    try:
-        return json.loads(result.stdout)
-    except ValueError:
-        print(f"  WARNING: `{' '.join(cmd)}` produced unparseable output — treating as unknown.")
-        return None
-
 
 def conan_option_args(name, options):
     """Build -o name/*:opt=value args for `conan create`/`conan graph info`."""

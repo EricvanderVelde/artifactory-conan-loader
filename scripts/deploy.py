@@ -5,8 +5,9 @@ Phase 2 — Upload bundle to Artifactory and build Conan packages.
 Run on the air-gapped machine after copying the bundle produced by fetch.py.
 Reads the manifest, uploads source tarballs to Artifactory, patches
 conandata.yml files to use Artifactory URLs, exports the recipes, then for
-every packages.yml entry and profile lets Conan build the entry's whole
-dependency graph (conan install --build=missing) and uploads what's new.
+every packages.yml entry and profile builds the entry's whole dependency
+graph in Conan's build order, one package at a time, uploading each binary
+as soon as it is built — so an interrupted run can simply be started again.
 Optionally builds and runs the test project.
 
 Usage:
@@ -17,7 +18,7 @@ Usage:
     # Skip conan build (sources-only upload):
     python3 scripts/deploy.py --bundle-dir bundle/ --no-build
 
-    # Rebuild even packages already uploaded under this package_id:
+    # Rebuild every package in each graph from source:
     python3 scripts/deploy.py --bundle-dir bundle/ --force-build
 
     # Also build and run the test project after provisioning:
@@ -32,6 +33,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -47,7 +49,7 @@ from provision import (
     art_exists, art_upload,
     _sha256_file, _file_checksums,
     walk_sources, _iter_git_sources, source_filename,
-    conan_option_args, conan_profile_args, conan_json, find_profile,
+    conan_option_args, conan_profile_args, find_profile,
 )
 
 VENDOR_CERTS_DIR = Path(__file__).resolve().parent.parent / "vendor" / "certs"
@@ -105,6 +107,7 @@ class Deployer:
         self.profile_path = self.profile_paths[0]
 
         self.url_map: dict = {}  # upstream URL -> Artifactory URL
+        self._uploaded: set = set()  # package references uploaded (or checked) this run
 
     # -- source upload -------------------------------------------------------
 
@@ -237,66 +240,92 @@ class Deployer:
             print(f"  {name}/{version}")
 
     def build_and_upload(self, name, version, options=None):
-        """Build the dependency graph of one packages.yml entry and upload it.
+        """Build the dependency graph of one packages.yml entry, one package at a time.
 
-        Conan decides which binaries the graph needs — including dependencies
-        with non-default options set by their consumers, and build tools — then
-        downloads the ones Artifactory already has and builds the rest. Every
-        recipe in the graph, and every binary that was built or was only in the
-        local cache, is uploaded; `conan upload` skips what the remote already has.
+        Conan's build order (`conan graph build-order`) lists every binary the
+        graph needs — including dependencies with non-default options set by
+        their consumers, and build tools — level by level, each with the exact
+        `conan install` arguments to build it on its own. Each package that
+        Artifactory doesn't have yet is built and uploaded straight away, so an
+        interrupted run (e.g. a CI job timeout) loses at most the package in
+        progress: the next run's build order no longer contains it.
         """
         ref = f"{name}/{version}"
-        common = [
-            f"--requires={ref}", "-r", self.a.remote_name,
-            *self._profile_args(),
-            *conan_option_args(name, options),
-            *_extra_conf_args(),
-            "--build=*" if self.a.force_build else "--build=missing",
-        ]
         if options:
             print(f"  Options: {options}")
+        common = [*self._profile_args(), "-r", self.a.remote_name, *_extra_conf_args()]
 
-        if not self.a.force_build:
-            info = conan_json(["conan", "graph", "info", *common, "--format=json"])
-            if info is not None:
-                statuses = {node.get("binary") for nid, node in info["graph"]["nodes"].items()
-                            if nid != "0"}
-                if "Invalid" in statuses:
-                    print(f"  WARNING: {ref} skipped — invalid configuration for this profile.")
-                    return
-                if not statuses & {"Build", "Cache"}:
-                    print(f"  {ref}: every binary already in Artifactory — nothing to build.")
-                    return
+        items = self._build_order(ref, name, options, common)
+        if items is None:
+            return
 
+        # A binary in the local cache isn't rebuilt, but may never have reached
+        # Artifactory (a run stopped between building and uploading it).
+        for item in items:
+            if item["binary"] == "Cache":
+                self._upload(item["pref"])
+
+        todo = [item for item in items if item["binary"] == "Build"]
+        if not todo:
+            print(f"  {ref}: every binary already in Artifactory — nothing to build.")
+            return
+        for i, item in enumerate(todo, 1):
+            print(f"\n  [{i}/{len(todo)}] {item['ref'].split('#')[0]} ({item['context']})")
+            with tempfile.TemporaryDirectory(prefix="deploy-") as tmp:
+                # --output-folder keeps the generated conanbuild.sh/conanrun.sh
+                # etc. out of the current directory; nothing here needs them.
+                subprocess.run(
+                    ["conan", "install", *shlex.split(item["build_args"]), *common,
+                     f"--output-folder={tmp}"],
+                    check=True,
+                )
+            self._upload(item["pref"])
+
+    def _build_order(self, ref, name, options, common):
+        """Every package of ref's graph in build order (dependencies first), or None
+        if the graph is an invalid configuration for this profile."""
         with tempfile.TemporaryDirectory(prefix="deploy-") as tmp:
-            graph_file = Path(tmp) / "graph.json"
-            pkglist_file = Path(tmp) / "pkglist.json"
-
-            print(f"  Building {ref} and its dependencies ...")
-            # --output-folder keeps the generated conanbuild.sh/conanrun.sh
-            # etc. out of the current directory; nothing here needs them.
+            out_file = Path(tmp) / "build-order.json"
+            # Not --reduce: that silently drops invalid packages instead of
+            # reporting them, and hides binaries that are only in the cache.
             result = subprocess.run(
-                ["conan", "install", *common, f"--output-folder={tmp}",
-                 "--format=json", f"--out-file={graph_file}"]
+                ["conan", "graph", "build-order", f"--requires={ref}",
+                 *conan_option_args(name, options), *common,
+                 "--build=*" if self.a.force_build else "--build=missing",
+                 "--order-by=configuration", "--format=json", f"--out-file={out_file}"],
+                capture_output=True, text=True,
             )
-            if result.returncode == 6:
-                print(f"  WARNING: {ref} skipped — invalid configuration for this profile.")
-                return
-            if result.returncode != 0:
-                raise subprocess.CalledProcessError(result.returncode, result.args)
+            # On an invalid graph Conan still writes the order, then exits 1.
+            order = json.loads(out_file.read_text())["order"] if out_file.exists() else None
+        items = [item for level in order or [] for item in level]
+        invalid = sorted({i["ref"].split("#")[0] for i in items if i["binary"] == "Invalid"})
+        if invalid:
+            print(f"  WARNING: {ref} skipped — invalid configuration for this profile: "
+                  f"{', '.join(invalid)}")
+            return None
+        if order is None or result.returncode != 0:
+            sys.exit(f"ERROR: conan graph build-order for {ref} failed:\n{result.stderr.strip()}")
+        return items
 
-            subprocess.run(
-                ["conan", "list", f"--graph={graph_file}", "--graph-recipes=*",
-                 "--graph-binaries=build", "--graph-binaries=cache",
-                 "--format=json", f"--out-file={pkglist_file}"],
-                check=True,
-            )
-            print(f"  Uploading {ref} and its dependencies ...")
-            subprocess.run(
-                ["conan", "upload", f"--list={pkglist_file}",
-                 "--remote", self.a.remote_name, "--confirm"],
-                check=True,
-            )
+    def _upload(self, pref):
+        """Upload one binary with its recipe, unless the remote already has it."""
+        if pref in self._uploaded:
+            return
+        self._uploaded.add(pref)
+        result = subprocess.run(
+            ["conan", "upload", pref, "--remote", self.a.remote_name, "--confirm",
+             "-vwarning", "--format=json"],
+            stdout=subprocess.PIPE, text=True, check=True,
+        )
+        uploaded = any(
+            prev.get("upload")
+            for ref_data in json.loads(result.stdout).get(self.a.remote_name, {}).values()
+            for rrev in ref_data.get("revisions", {}).values()
+            for pkg in rrev.get("packages", {}).values()
+            for prev in pkg.get("revisions", {}).values()
+        )
+        if uploaded:
+            print(f"  Uploaded {pref.split('#')[0]}:{pref.split(':')[-1][:12]}")
 
     # -- test project --------------------------------------------------------
 
@@ -443,6 +472,8 @@ def _conan_profile_list():
 
 
 def main():
+    # Line-buffer our own output so it stays in order with Conan's in CI logs.
+    sys.stdout.reconfigure(line_buffering=True)
     repo_root = Path(__file__).resolve().parent.parent
 
     p = argparse.ArgumentParser(
