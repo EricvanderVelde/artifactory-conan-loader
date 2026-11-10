@@ -39,8 +39,9 @@ Workflow
      python3 scripts/deploy.py --bundle-dir bundle/
 
 Environment variables:
-    CCI_PATH   Path to an existing local CCI clone
-    CCI_URL    URL to clone conan-center-index from (only if CCI_PATH is absent)
+    CCI_URL    Git repository of conan-center-index (see --cci-url)
+    CCI_REF    Branch, tag or commit of CCI_URL (see --cci-ref)
+    CCI_PATH   Folder of the conan-center-index clone (see --cci-path)
 """
 
 import argparse
@@ -184,6 +185,54 @@ def _vendored_tarball(name, version):
     return path if path.exists() else None
 
 
+def _git(path, *args):
+    """Run git in path; exit with git's own message if it fails."""
+    result = subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True)
+    if result.returncode != 0:
+        sys.exit(f"ERROR: git {' '.join(args)} (in {path}) failed:\n{result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def sync_cci_clone(path, url, ref=None):
+    """Bring the conan-center-index clone at path to ref of url (a branch, tag or
+    commit; default: the repository's default branch), as a shallow clone.
+
+    Clones when path doesn't exist yet. An existing clone is only updated when
+    it was cloned from the same URL and has no local changes — anything else is
+    an error rather than silently overwritten.
+    """
+    path = Path(path)
+    if not path.exists():
+        print(f"Cloning conan-center-index from {url} ...")
+        path.mkdir(parents=True)
+        _git(path, "init", "--quiet")
+        _git(path, "remote", "add", "origin", url)
+    else:
+        if not (path / ".git").exists():
+            sys.exit(f"ERROR: {path} exists but isn't a git clone, so it can't be updated "
+                     f"from {url}.\n  Remove it, or drop --cci-url to use it as it is.")
+        origin = _git(path, "remote", "get-url", "origin")
+        if origin.rstrip("/").removesuffix(".git") != url.rstrip("/").removesuffix(".git"):
+            sys.exit(f"ERROR: {path} was cloned from {origin}, not {url}.\n"
+                     f"  Remove it, or pass --cci-path for a separate clone.")
+        if _git(path, "status", "--porcelain"):
+            sys.exit(f"ERROR: {path} has local changes; fetch.py won't overwrite them.\n"
+                     f"  Commit, stash or discard them, or drop --cci-url to use it as it is.")
+        print(f"Updating conan-center-index from {url} ...")
+    _git(path, "fetch", "--quiet", "--depth=1", "origin", ref or "HEAD")
+    _git(path, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+
+
+def git_commit(path):
+    """{'commit', 'date'} of the checked-out commit in path, or None if it isn't a git clone."""
+    result = subprocess.run(["git", "-C", str(path), "log", "-1", "--format=%H %cs"],
+                            capture_output=True, text=True)
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    commit, date = result.stdout.split()
+    return {"commit": commit, "date": date}
+
+
 class Fetcher:
     def __init__(self, args):
         self.a = args
@@ -192,19 +241,22 @@ class Fetcher:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.recipes_dir.mkdir(parents=True, exist_ok=True)
 
-        # CCI: use --cci-path if given, else clone from --cci-url
-        if args.cci_path:
-            self.cci_path = Path(args.cci_path)
-        else:
-            self.cci_path = self.output_dir / "conan-center-index"
-
-        if not self.cci_path.exists():
-            cci_url = args.cci_url or CCI_DEFAULT_URL
-            print(f"Cloning conan-center-index from {cci_url} ...")
-            subprocess.run(
-                ["git", "clone", "--depth=1", cci_url, str(self.cci_path)],
-                check=True,
-            )
+        # CCI clone: --cci-path, else <output-dir>/conan-center-index. With
+        # --cci-url, fetch.py keeps it at the latest commit of --cci-ref;
+        # without, an existing clone is used as it is.
+        self.cci_path = (Path(args.cci_path) if args.cci_path
+                         else self.output_dir / "conan-center-index")
+        if args.cci_url:
+            sync_cci_clone(self.cci_path, args.cci_url, args.cci_ref)
+        elif not self.cci_path.exists():
+            sync_cci_clone(self.cci_path, CCI_DEFAULT_URL, args.cci_ref)
+        elif args.cci_ref:
+            print(f"  WARNING: --cci-ref ignored: {self.cci_path} is used as it is "
+                  f"(pass --cci-url to have fetch.py update it).")
+        self.cci_commit = git_commit(self.cci_path)
+        print(f"conan-center-index: {self.cci_path}"
+              + (f" at {self.cci_commit['commit'][:12]} ({self.cci_commit['date']})"
+                 if self.cci_commit else " (not a git clone)"))
 
         self.profiles = [resolve_profile(p) for p in args.profile]
 
@@ -500,6 +552,8 @@ class Fetcher:
             print(f"  {name}/{version}  [{folder}]{opt_hint}")
 
         manifest = {
+            # The conan-center-index commit these recipes and versions come from.
+            "cci": {"url": self.a.cci_url or None, **(self.cci_commit or {})},
             "packages": [
                 {"name": n, "version": v, "folder": f, "options": opts,
                  "top_level": (n, v, _opts_key(opts)) in self.top_keys}
@@ -551,13 +605,20 @@ def main():
     g = p.add_argument_group("conan-center-index")
     g.add_argument("--cci-url", metavar="URL",
                    default=os.environ.get("CCI_URL", ""),
-                   help=f"URL to clone conan-center-index from "
-                        f"(default: {CCI_DEFAULT_URL}). "
-                        f"Point this at a local git mirror.")
+                   help="Git repository of conan-center-index, e.g. a mirror in the "
+                        "disconnected network. fetch.py clones it to the --cci-path "
+                        "folder and brings that clone to the latest commit of "
+                        "--cci-ref on every run. Without it, an existing --cci-path "
+                        f"is used as it is (and a missing one is cloned from "
+                        f"{CCI_DEFAULT_URL}).")
+    g.add_argument("--cci-ref", metavar="REF",
+                   default=os.environ.get("CCI_REF", ""),
+                   help="Branch, tag or commit of --cci-url to use "
+                        "(default: the repository's default branch).")
     g.add_argument("--cci-path", metavar="PATH",
                    default=os.environ.get("CCI_PATH", ""),
-                   help="Path to an existing local CCI clone "
-                        "(skips cloning; takes precedence over --cci-url)")
+                   help="Folder of the conan-center-index clone "
+                        "(default: <output-dir>/conan-center-index).")
 
     g = p.add_argument_group("Dependency resolution")
     g.add_argument("--profile", metavar="NAME_OR_PATH", action="append",

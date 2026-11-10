@@ -93,15 +93,25 @@ python3 scripts/fetch.py \
     --output-dir bundle/
 ```
 
-If the CCI clone does not exist yet, pass `--cci-url` and the script will
-clone it for you (requires git access to that URL):
+Or let `fetch.py` manage the clone: pass `--cci-url` (or set `CCI_URL`) with
+the git repository of conan-center-index — e.g. a mirror in the disconnected
+network — and it clones it to `bundle/conan-center-index` (or `--cci-path`)
+and brings that clone to the latest commit on every run.  `--cci-ref` (or
+`CCI_REF`) picks a branch, tag or commit instead of the default branch:
 
 ```bash
 python3 scripts/fetch.py \
     --packages-file packages.yml \
-    --cci-url https://github.com/conan-io/conan-center-index \
+    --cci-url https://git.example.internal/mirrors/conan-center-index.git \
+    --cci-ref 2026-11-snapshot \
     --output-dir bundle/
 ```
+
+`fetch.py` only updates a clone that was cloned from that same URL and has no
+local changes; otherwise it stops with an error instead of overwriting
+anything.  Without `--cci-url`, an existing clone is used as it is.  Either
+way, `manifest.yml` records the conan-center-index commit the bundle was
+resolved from.
 
 What the script produces in `bundle/`:
 
@@ -248,8 +258,9 @@ for step 2, which is a plain HTTP upload to a *generic* Artifactory repo
 
 | Variable | Default | Used by |
 |---|---|---|
-| `CCI_URL` | `https://github.com/conan-io/conan-center-index` | fetch.py |
-| `CCI_PATH` | _(none)_ | fetch.py |
+| `CCI_URL` | _(none)_ — git repository of conan-center-index to clone and keep up to date | fetch.py |
+| `CCI_REF` | _(the repository's default branch)_ | fetch.py |
+| `CCI_PATH` | `bundle/conan-center-index` | fetch.py, renovate-airgap.js |
 | `ARTIFACTORY_URL` | `http://localhost:8082/artifactory` | deploy.py (default for `--sources-url`) |
 | `ARTIFACTORY_USER` | `admin` | deploy.py (default for `--sources-user`) |
 | `ARTIFACTORY_PASSWORD` | `password` | deploy.py (default for `--sources-pass`) |
@@ -389,15 +400,16 @@ write `renovate-report.json` into your checkout.
 
 Renovate only sees the packages listed in `packages.yml`.  Their dependencies
 are picked by `fetch.py` from the local conan-center-index clone, so those
-stay up to date by updating the clone before running `fetch.py`:
+stay up to date with the clone.  With `CCI_URL` set (see
+[Step 1](#step-1--fetch-disconnected-machine)), `fetch.py` updates the clone
+itself on every run; a clone you manage yourself can be updated with:
 
 ```bash
-git -C bundle/conan-center-index fetch --depth=1 origin master
-git -C bundle/conan-center-index reset --hard origin/master
+git -C bundle/conan-center-index fetch --depth=1 origin HEAD
+git -C bundle/conan-center-index checkout --detach FETCH_HEAD
 ```
 
-(A plain `git pull` refuses to merge into this shallow clone.  The `reset`
-discards local changes in the clone, which it shouldn't have.)
+(A plain `git pull` refuses to merge into this shallow clone.)
 
 Conan always picks the newest version a recipe allows, so a dependency only
 stays behind when the recipe that requires it asks for an exact version or a
@@ -467,16 +479,17 @@ network.  Define these CI/CD variables (Settings → CI/CD → Variables):
 |---|---|
 | `ARTIFACTORY_URL` | e.g. `https://artifactory.example/artifactory` |
 | `ARTIFACTORY_USER`, `ARTIFACTORY_PASSWORD` | protected; the password also masked (an access token works too) |
-| `CCI_GIT_URL` | internal git mirror of conan-center-index (`CCI_REF` picks the branch or tag, default `master`) |
+| `CCI_URL` | git repository of conan-center-index in the disconnected network (the `CCI_REF` variable in `.gitlab-ci.yml` picks a branch, tag or commit; empty = default branch) |
 | `BUILD_IMAGE` | image with the profile's compiler (gcc 15), CMake, Python 3 + PyYAML, Conan 2, git, curl |
 | `RENOVATE_IMAGE` | e.g. `<registry>/renovate/renovate:41` |
 
 The pipeline follows the steps above:
 
 1. **fetch** runs on every change to `packages.yml`, `profiles/` or
-   `scripts/`.  Its artifact is the bundle without sources, plus
-   `cci-commit.txt` recording the conan-center-index commit it was resolved
-   against; the job log ends with the "Newer versions" report.
+   `scripts/`.  It clones `CCI_URL` itself; its artifact is the bundle
+   without sources, whose `manifest.yml` records the conan-center-index
+   commit it was resolved against.  The job log ends with the "Newer
+   versions" report.
 2. **Download (by hand)**: take that artifact to the connected side, run
    `python3 bundle/download_sources.py`, and bring the complete bundle back
    as one `bundle.tar.gz` with `bundle/` as its top-level folder — e.g. into

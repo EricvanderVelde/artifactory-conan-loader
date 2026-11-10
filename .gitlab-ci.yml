@@ -5,8 +5,8 @@
 #   1. fetch     On every change to packages.yml, profiles/ or scripts/:
 #                resolves the dependency graph against the conan-center-index
 #                snapshot and keeps the bundle *without sources* as a job
-#                artifact (recipes, manifest.yml, download_sources.{json,py},
-#                cci-commit.txt).
+#                artifact (recipes, download_sources.{json,py}, and manifest.yml,
+#                which records the conan-center-index commit used).
 #   2. (manual)  Take that artifact to the connected side, run
 #                `python3 bundle/download_sources.py` there, and bring the
 #                complete bundle back as one bundle.tar.gz (top-level folder
@@ -23,7 +23,8 @@
 #   ARTIFACTORY_URL        e.g. https://artifactory.example/artifactory
 #   ARTIFACTORY_USER       protected
 #   ARTIFACTORY_PASSWORD   protected + masked (an access token works too)
-#   CCI_GIT_URL            internal git mirror of conan-center-index
+#   CCI_URL                git repository of conan-center-index in the
+#                          disconnected network (CCI_REF below picks the ref)
 #   BUILD_IMAGE            image with the profile's compiler (gcc 15), cmake,
 #                          python3 + pyyaml, Conan 2 (tested with 2.34), git, curl
 #   RENOVATE_IMAGE         e.g. <registry>/renovate/renovate:41
@@ -31,8 +32,7 @@
 stages: [check, fetch, deploy, test]
 
 variables:
-  CCI_PATH: bundle/conan-center-index    # fetch.py and renovate-airgap.js read this
-  CCI_REF: master                        # branch or tag of the CCI mirror to use
+  CCI_REF: ""                          # branch, tag or commit of CCI_URL; empty = its default branch
   CONAN_REMOTE_NAME: artifactory
   CONAN_HOME: $CI_PROJECT_DIR/.conan2    # fresh Conan cache per job
   # Conan logs in to the remote named "artifactory" with these when needed.
@@ -46,12 +46,16 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "web"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
-# The conan-center-index snapshot, cloned to where fetch.py and Renovate
-# expect it (inside the checkout: Renovate only reads files in there).
+# The conan-center-index snapshot for Renovate, cloned the way fetch.py does
+# it (fetch.py clones CCI_URL itself) and to the same place, which is where
+# renovate-airgap.js looks by default — Renovate only reads files inside the
+# checkout.
 .cci-snapshot:
   before_script:
-    - git clone --quiet --depth=1 --branch "$CCI_REF" "$CCI_GIT_URL" "$CCI_PATH"
-    - echo "conan-center-index $(git -C "$CCI_PATH" log -1 --format='%h %cd')"
+    - git init --quiet bundle/conan-center-index
+    - git -C bundle/conan-center-index fetch --quiet --depth=1 "$CCI_URL" "${CCI_REF:-HEAD}"
+    - git -C bundle/conan-center-index checkout --quiet --detach FETCH_HEAD
+    - echo "conan-center-index $(git -C bundle/conan-center-index log -1 --format='%h %cs')"
 
 # Conan remote for Artifactory in the job's fresh Conan cache.
 .conan-remote:
@@ -100,7 +104,6 @@ renovate:
 fetch:
   stage: fetch
   image: $BUILD_IMAGE
-  extends: .cci-snapshot
   rules:
     - if: $BUNDLE_URL                    # deploy pipelines don't fetch
       when: never
@@ -108,10 +111,10 @@ fetch:
       changes: [packages.yml, profiles/**/*, scripts/**/*]
     - if: $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web"
   script:
-    # Resolves for every profile under profiles/; ends with the
-    # "Newer versions in conan-center-index" report.
+    # Clones CCI_URL (at CCI_REF) to bundle/conan-center-index, resolves for every profile
+    # under profiles/, and ends with the "Newer versions in
+    # conan-center-index" report. manifest.yml records the CCI commit used.
     - python3 scripts/fetch.py --packages-file packages.yml --output-dir bundle
-    - git -C "$CCI_PATH" rev-parse HEAD > bundle/cci-commit.txt
   artifacts:
     name: bundle-request-$CI_COMMIT_SHORT_SHA
     paths: [bundle/]
