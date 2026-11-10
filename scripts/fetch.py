@@ -60,15 +60,14 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).parent))
 from provision import (
-    CCI_DEFAULT_URL,
+    CCI_DEFAULT_URL, PROFILES_DIR,
     walk_sources, _iter_git_sources, source_filename,
-    conan_option_args,
+    conan_option_args, conan_profile_args, find_profile,
     load_packages_file,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VENDOR_SOURCES_DIR = REPO_ROOT / "vendor" / "sources"
-PROFILES_DIR = REPO_ROOT / "profiles"
 
 
 def _version_items(version):
@@ -105,11 +104,9 @@ def _opts_key(options):
 
 
 def resolve_profile(name):
-    """A profile path as given, else a file of that name under profiles/."""
-    for candidate in (Path(name), PROFILES_DIR / name):
-        if candidate.is_file():
-            return candidate.resolve()
-    sys.exit(f"ERROR: Profile not found: {name} (looked for it as a path and under {PROFILES_DIR})")
+    """find_profile(), or exit: resolving needs the profile file itself."""
+    return find_profile(name) or sys.exit(
+        f"ERROR: Profile not found: {name} (looked for it as a path and under {PROFILES_DIR})")
 
 
 class ConanResolver:
@@ -163,7 +160,7 @@ class ConanResolver:
         """Return the nodes of the resolved graph for name/version, keyed by node id."""
         cmd = [
             "graph", "info", f"--requires={name}/{version}", "-r", self.REMOTE,
-            f"--profile:host={profile}", f"--profile:build={profile}",
+            *conan_profile_args(profile),
             *conan_option_args(name, options),
             "--format=json",
         ]
@@ -213,6 +210,11 @@ class Fetcher:
 
         self._config_cache: dict = {}
         self._copied: set = set()  # (name, folder) recipes refreshed from CCI this run
+        # Filled by resolve_packages():
+        self.top_keys: set = set()      # entries listed in packages.yml (deploy builds their graphs)
+        # (name, version) -> {(requirer "name/version", requirement as written)},
+        # for report_newer_versions()
+        self.required_by: dict = {}
         self.pins: dict = {}
         for pin in (args.pin or []):
             if "=" in pin:
@@ -281,41 +283,33 @@ class Fetcher:
         folders: dict = {}             # key -> explicit recipe folder (top-level refs only)
         resolved_versions: dict = {}   # name -> {versions}, for the pin check below
 
-        self.top_keys = set()          # entries listed in packages.yml (deploy builds their graphs)
-        # (name, version) -> {(requirer "name/version", requirement as written)},
-        # for report_newer_versions()
-        self.required_by: dict = {}
         for name, version, folder, options in specs:
             top_key = (name, version, _opts_key(options))
             self.top_keys.add(top_key)
+            config_folder = self._auto_folder(name, version)  # clear error if not in CCI
             if folder:
-                config_folder = self._auto_folder(name, version)
                 if folder != config_folder:
                     sys.exit(f"ERROR: {name}/{version}:{folder} — CCI config.yml maps this "
                              f"version to folder '{config_folder}', and Conan resolves with that.")
                 folders[top_key] = folder
-            else:
-                self._auto_folder(name, version)  # clear error if the version isn't in CCI
 
             for profile in self.profiles:
                 nodes = resolver.graph(name, version, options, profile)
                 top_ids = {i for i in nodes["0"].get("dependencies", {})
                            if nodes[i]["name"] == name and nodes[i]["context"] == "host"}
-
-                def key_of(nid):
-                    n = nodes[nid]
-                    return top_key if nid in top_ids else (n["name"], str(n["version"]), ())
+                keys = {nid: top_key if nid in top_ids else (n["name"], str(n["version"]), ())
+                        for nid, n in nodes.items() if nid != "0"}
 
                 graph_keys = set()
                 for nid, node in nodes.items():
                     if nid == "0":
                         continue
-                    key = key_of(nid)
+                    key = keys[nid]
                     graph_keys.add(key)
                     resolved_versions.setdefault(node["name"], set()).add(str(node["version"]))
                     deps = edges.setdefault(key, [])
                     for dep_id, dep in node.get("dependencies", {}).items():
-                        dep_key = key_of(dep_id)
+                        dep_key = keys[dep_id]
                         if dep_key != key and dep_key not in deps:
                             deps.append(dep_key)
                         if dep.get("direct") and dep.get("require"):
@@ -353,7 +347,7 @@ class Fetcher:
         for key in order:
             name, version, opts = key
             _recipe_dir, actual_folder = self.copy_recipe(name, version, folders.get(key))
-            pkg_list.append((name, version, actual_folder, dict(opts) or None))
+            pkg_list.append((name, version, actual_folder, dict(opts)))
         return pkg_list
 
     def report_newer_versions(self, pkg_list):
@@ -507,7 +501,7 @@ class Fetcher:
 
         manifest = {
             "packages": [
-                {"name": n, "version": v, "folder": f, "options": dict(opts) if opts else {},
+                {"name": n, "version": v, "folder": f, "options": opts,
                  "top_level": (n, v, _opts_key(opts)) in self.top_keys}
                 for n, v, f, opts in pkg_list
             ]
@@ -538,8 +532,6 @@ class Fetcher:
 
 
 def main():
-    repo_root = Path(__file__).resolve().parent.parent
-
     p = argparse.ArgumentParser(
         description="Phase 1: Resolve packages and generate a source download script",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -551,7 +543,7 @@ def main():
     p.add_argument("--packages-file", metavar="FILE",
                    help="YAML file listing packages and options")
     p.add_argument("--output-dir", metavar="DIR",
-                   default=str(repo_root / "bundle"),
+                   default=str(REPO_ROOT / "bundle"),
                    help="Directory for the output bundle (default: ./bundle)")
 
     g = p.add_argument_group("conan-center-index")

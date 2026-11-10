@@ -22,59 +22,8 @@ except ImportError:
     sys.exit("ERROR: PyYAML is required.  Run: pip install pyyaml")
 
 
-GITHUB_RAW = "https://raw.githubusercontent.com/conan-io/conan-center-index/master"
-GITHUB_API = "https://api.github.com/repos/conan-io/conan-center-index/contents"
 CCI_DEFAULT_URL = "https://github.com/conan-io/conan-center-index"
-
-
-# ---------------------------------------------------------------------------
-# GitHub helpers
-# ---------------------------------------------------------------------------
-
-def _gh_headers(token=""):
-    h = {
-        "Accept": "application/vnd.github.v3+json",
-        "User-Agent": "conan2-provision-script",
-    }
-    if token:
-        h["Authorization"] = f"token {token}"
-    return h
-
-
-def gh_fetch_text(path, token=""):
-    url = f"{GITHUB_RAW}/{path}"
-    req = urllib.request.Request(url, headers=_gh_headers(token))
-    try:
-        with urllib.request.urlopen(req) as r:
-            return r.read().decode()
-    except urllib.error.HTTPError as e:
-        sys.exit(f"ERROR: Could not fetch {url} — HTTP {e.code}")
-
-
-def gh_list_dir(path, token=""):
-    url = f"{GITHUB_API}/{path}?ref=master"
-    req = urllib.request.Request(url, headers=_gh_headers(token))
-    try:
-        with urllib.request.urlopen(req) as r:
-            return json.load(r)
-    except urllib.error.HTTPError as e:
-        sys.exit(f"ERROR: Could not list {url} — HTTP {e.code}")
-
-
-def gh_fetch_recipe_dir(github_path, local_dir, token="", skip=None):
-    """Recursively download a GitHub directory into local_dir."""
-    skip = skip or set()
-    local_dir.mkdir(parents=True, exist_ok=True)
-    for item in gh_list_dir(github_path, token):
-        if item["name"] in skip:
-            continue
-        dest = local_dir / item["name"]
-        if item["type"] == "file":
-            if not dest.exists():
-                print(f"      {item['name']}")
-                dest.write_text(gh_fetch_text(f"{github_path}/{item['name']}", token))
-        elif item["type"] == "dir":
-            gh_fetch_recipe_dir(f"{github_path}/{item['name']}", dest, token, skip)
+PROFILES_DIR = Path(__file__).resolve().parent.parent / "profiles"
 
 
 # ---------------------------------------------------------------------------
@@ -231,9 +180,21 @@ def conan_option_args(name, options):
     return args
 
 
-def conan_cppstd_args(cppstd):
-    """`-s compiler.cppstd=...` override, or nothing to keep the profile's own value."""
-    return ["-s", f"compiler.cppstd={cppstd}"] if cppstd else []
+def find_profile(name):
+    """A profile path as given, else a file of that name under profiles/; None if neither exists."""
+    for candidate in (Path(name), PROFILES_DIR / name):
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def conan_profile_args(profile, cppstd=None):
+    """Use one profile for both build and host context; cppstd overrides the
+    profile's compiler.cppstd (None keeps the profile's own value)."""
+    args = [f"--profile:build={profile}", f"--profile:host={profile}"]
+    if cppstd:
+        args += ["-s", f"compiler.cppstd={cppstd}"]
+    return args
 
 
 # ---------------------------------------------------------------------------

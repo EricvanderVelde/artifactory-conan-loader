@@ -47,7 +47,7 @@ from provision import (
     art_exists, art_upload,
     _sha256_file, _file_checksums,
     walk_sources, _iter_git_sources, source_filename,
-    conan_cppstd_args, conan_option_args, conan_json,
+    conan_option_args, conan_profile_args, conan_json, find_profile,
 )
 
 VENDOR_CERTS_DIR = Path(__file__).resolve().parent.parent / "vendor" / "certs"
@@ -95,29 +95,16 @@ class Deployer:
             (p["name"], p["version"], p["folder"], p.get("options") or {})
             for p in packages
         ]
-        # The packages.yml entries, whose dependency graphs get built. A
-        # manifest written before fetch.py recorded this has no top_level
-        # keys; then every entry's own graph is built.
-        if any("top_level" in p for p in packages):
-            self.top_level = [(p["name"], p["version"], p.get("options") or {})
-                              for p in packages if p.get("top_level")]
-        else:
-            self.top_level = [(n, v, o) for n, v, _f, o in self.pkg_list]
+        # The packages.yml entries, whose dependency graphs get built.
+        self.top_level = [(p["name"], p["version"], p.get("options") or {})
+                          for p in packages if p.get("top_level")]
 
-        profiles_dir = Path(__file__).resolve().parent.parent / "profiles"
-        self.profile_paths = [self._resolve_profile(name, profiles_dir) for name in args.profile]
+        # A name that isn't a file is passed on as is: Conan then looks it up
+        # as a profile registered in its own home.
+        self.profile_paths = [find_profile(name) or Path(name) for name in args.profile]
         self.profile_path = self.profile_paths[0]
 
         self.url_map: dict = {}  # upstream URL -> Artifactory URL
-
-    @staticmethod
-    def _resolve_profile(name, profiles_dir):
-        profile = Path(name)
-        if not profile.exists():
-            candidate = profiles_dir / name
-            if candidate.exists():
-                profile = candidate
-        return profile
 
     # -- source upload -------------------------------------------------------
 
@@ -231,11 +218,7 @@ class Deployer:
         # so profiles for different C++ standards really build different
         # binaries (instead of all being forced to one standard and then
         # skipped as "already in Artifactory").
-        return [
-            f"--profile:build={self.profile_path}",
-            f"--profile:host={self.profile_path}",
-            *conan_cppstd_args(self.a.cppstd),
-        ]
+        return conan_profile_args(self.profile_path, self.a.cppstd)
 
     def export_recipes(self):
         """Export every bundled recipe (with its patched conandata.yml) to the local cache.
@@ -243,11 +226,8 @@ class Deployer:
         The graphs built below then resolve every package from these exports,
         never from a remote recipe.
         """
-        exported = set()
-        for name, version, folder, _options in self.pkg_list:
-            if (name, version) in exported:
-                continue
-            exported.add((name, version))
+        recipes = {(name, version): folder for name, version, folder, _opts in self.pkg_list}
+        for (name, version), folder in recipes.items():
             result = subprocess.run(
                 ["conan", "export", str(self._recipe_dir(name, folder)), "--version", version],
                 capture_output=True, text=True,
@@ -426,6 +406,9 @@ class Deployer:
                 self.upload_sources(name, version, self._recipe_dir(name, folder))
 
         if not self.a.no_build:
+            if not self.top_level:
+                sys.exit("ERROR: manifest.yml marks no packages.yml entries (top_level) — it was "
+                         "written by an older fetch.py.\n  Re-run fetch.py to rebuild the bundle.")
             print("\n=== Exporting recipes ===")
             self.export_recipes()
             for profile_path in self.profile_paths:
