@@ -196,13 +196,25 @@ What the script does:
    and rejects it (409) on a mismatch, instead of storing it as unverified.
 3. Patches each `conandata.yml` in-place to replace upstream URLs with
    Artifactory URLs.
-4. For each package, computes the exact `package_id` for the current
-   profile/options (`conan graph info`) and checks whether the Artifactory
-   remote already has it (`conan list ... -r <remote>`) — if so, the build is
-   skipped. Otherwise runs `conan export`, `conan create`, and `conan upload`
-   in dependency order.
+4. Exports every bundled recipe (`conan export`) to the local Conan cache.
+5. For each profile and each `packages.yml` entry, lets Conan build that
+   entry's whole dependency graph:
+   - `conan graph info` first: if Artifactory already has every binary the
+     graph needs, the entry is skipped without downloading anything.
+   - Otherwise `conan install --requires=<entry> --build=missing -r <remote>`
+     downloads the binaries Artifactory has and builds the rest — including
+     dependencies whose options a consumer changes (e.g. `lightpcapng` with
+     `shared=True` needs a shared `zlib`) and build tools.
+   - `conan upload` then uploads every recipe in the graph and every binary
+     that was built or was only in the local cache (selected with
+     `conan list --graph`); anything Artifactory already has is skipped.
 
-Step 4 (the actual Conan package upload) authenticates via the Conan remote
+Artifactory ends up with exactly the binaries the `packages.yml` entries
+need, per profile.  A dependency is only built with the options its
+consumers ask for — if you also need, say, a default static `zlib` on its
+own, list `zlib` in `packages.yml`.
+
+Step 5 (the actual Conan package upload) authenticates via the Conan remote
 you already configured and logged in to in Step 0 — it needs no credentials
 of its own. `--sources-url`/`--sources-user`/`--sources-pass` are only used
 for step 2, which is a plain HTTP upload to a *generic* Artifactory repo
@@ -213,8 +225,8 @@ for step 2, which is a plain HTTP upload to a *generic* Artifactory repo
 | Flag | Description |
 |---|---|
 | `--no-mirror` | Skip source upload (assume sources already in Artifactory) |
-| `--no-build` | Skip `conan create` / `conan upload` |
-| `--force-build` | Rebuild and re-upload even if the exact `package_id` already exists on the remote |
+| `--no-build` | Skip `conan export` / `conan install` / `conan upload` |
+| `--force-build` | Rebuild every package in each graph from source (`--build='*'`), even binaries Artifactory already has |
 | `--run-tests` | Build and run `test_project/` after provisioning |
 | `--cppstd STD` | Override `compiler.cppstd` for every profile (default: each profile's own `compiler.cppstd`) |
 | `--profile NAME` | Conan profile name or path; repeatable to deploy every package per profile (default: `$CONAN_PROFILE`, or every profile from `conan profile list`) |

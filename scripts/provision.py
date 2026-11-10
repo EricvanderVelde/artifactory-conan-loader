@@ -236,47 +236,6 @@ def conan_cppstd_args(cppstd):
     return ["-s", f"compiler.cppstd={cppstd}"] if cppstd else []
 
 
-def conan_package_id(recipe_dir, name, version, profile_path, cppstd, options):
-    """Return the package_id conan would build for this recipe+profile+options.
-
-    cppstd overrides the profile's compiler.cppstd; None keeps the profile's.
-
-    None if it can't be determined (e.g. a dependency isn't resolvable yet) —
-    callers should fall through to building in that case.
-    """
-    cmd = [
-        "conan", "graph", "info", str(recipe_dir),
-        "--version", version,
-        f"--profile:build={profile_path}", f"--profile:host={profile_path}",
-        *conan_cppstd_args(cppstd),
-        *conan_option_args(name, options),
-        "--format=json",
-    ]
-    data = conan_json(cmd)
-    if data is None:
-        return None
-    graph = data.get("graph", {})
-    root_id = next(iter(graph.get("root", {})), None)
-    return graph.get("nodes", {}).get(root_id, {}).get("package_id")
-
-
-def conan_package_exists(name, version, package_id, remote_name):
-    """Return True if this exact package_id is already uploaded to the given remote."""
-    cmd = ["conan", "list", f"{name}/{version}:{package_id}",
-           "-r", remote_name, "--format=json"]
-    data = conan_json(cmd)
-    if data is None:
-        return False
-    info = next(iter(data.values()), {})
-    if not isinstance(info, dict) or "error" in info:
-        return False  # not found, or the query itself failed — either way, don't skip the build
-    for ref_data in info.values():
-        for rrev_data in ref_data.get("revisions", {}).values():
-            if package_id in rrev_data.get("packages", {}):
-                return True
-    return False
-
-
 # ---------------------------------------------------------------------------
 # Packages YAML
 # ---------------------------------------------------------------------------

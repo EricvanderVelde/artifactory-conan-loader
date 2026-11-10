@@ -281,7 +281,7 @@ class Fetcher:
         folders: dict = {}             # key -> explicit recipe folder (top-level refs only)
         resolved_versions: dict = {}   # name -> {versions}, for the pin check below
 
-        self.top_keys = set()          # entries listed in packages.yml
+        self.top_keys = set()          # entries listed in packages.yml (deploy builds their graphs)
         # (name, version) -> {(requirer "name/version", requirement as written)},
         # for report_newer_versions()
         self.required_by: dict = {}
@@ -507,7 +507,8 @@ class Fetcher:
 
         manifest = {
             "packages": [
-                {"name": n, "version": v, "folder": f, "options": dict(opts) if opts else {}}
+                {"name": n, "version": v, "folder": f, "options": dict(opts) if opts else {},
+                 "top_level": (n, v, _opts_key(opts)) in self.top_keys}
                 for n, v, f, opts in pkg_list
             ]
         }

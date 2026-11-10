@@ -4,8 +4,9 @@ Phase 2 — Upload bundle to Artifactory and build Conan packages.
 
 Run on the air-gapped machine after copying the bundle produced by fetch.py.
 Reads the manifest, uploads source tarballs to Artifactory, patches
-conandata.yml files to use Artifactory URLs, then builds and uploads every
-Conan package whose exact package_id isn't already on the remote.
+conandata.yml files to use Artifactory URLs, exports the recipes, then for
+every packages.yml entry and profile lets Conan build the entry's whole
+dependency graph (conan install --build=missing) and uploads what's new.
 Optionally builds and runs the test project.
 
 Usage:
@@ -33,6 +34,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -45,14 +47,14 @@ from provision import (
     art_exists, art_upload,
     _sha256_file, _file_checksums,
     walk_sources, _iter_git_sources, source_filename,
-    conan_cppstd_args, conan_option_args, conan_package_id, conan_package_exists,
+    conan_cppstd_args, conan_option_args, conan_json,
 )
 
 VENDOR_CERTS_DIR = Path(__file__).resolve().parent.parent / "vendor" / "certs"
 
 
-def _extra_conf_args(name):
-    """Extra `-c` conf overrides needed to build this recipe fully offline.
+def _extra_conf_args():
+    """Extra `-c` conf overrides needed to build fully offline.
 
     A handful of recipes fetch something directly in Python code during
     source() rather than declaring it in conandata.yml, so fetch.py's
@@ -63,11 +65,14 @@ def _extra_conf_args(name):
       recipe itself exposes `user.libcurl.cert:url`/`:sha256` for exactly
       this kind of override; point it at the vendored copy via a file://
       URL, which conan's own download() tool supports natively.
+
+    A user.* conf only means something to the recipe that reads it, so these
+    are passed for every graph — libcurl may be built as a dependency of any
+    packages.yml entry, not only when it is listed itself.
     """
-    if name == "libcurl":
-        cacert = VENDOR_CERTS_DIR / "cacert-2025-11-04.pem"
-        if cacert.exists():
-            return ["-c", f"user.libcurl.cert:url=file://{cacert}"]
+    cacert = VENDOR_CERTS_DIR / "cacert-2025-11-04.pem"
+    if cacert.exists():
+        return ["-c", f"user.libcurl.cert:url=file://{cacert}"]
     return []
 
 
@@ -85,10 +90,19 @@ class Deployer:
                 f"  Run fetch.py first to populate the bundle."
             )
         data = yaml.safe_load(manifest_path.read_text()) or {}
+        packages = data.get("packages", [])
         self.pkg_list = [
             (p["name"], p["version"], p["folder"], p.get("options") or {})
-            for p in data.get("packages", [])
+            for p in packages
         ]
+        # The packages.yml entries, whose dependency graphs get built. A
+        # manifest written before fetch.py recorded this has no top_level
+        # keys; then every entry's own graph is built.
+        if any("top_level" in p for p in packages):
+            self.top_level = [(p["name"], p["version"], p.get("options") or {})
+                              for p in packages if p.get("top_level")]
+        else:
+            self.top_level = [(n, v, o) for n, v, _f, o in self.pkg_list]
 
         profiles_dir = Path(__file__).resolve().parent.parent / "profiles"
         self.profile_paths = [self._resolve_profile(name, profiles_dir) for name in args.profile]
@@ -223,45 +237,86 @@ class Deployer:
             *conan_cppstd_args(self.a.cppstd),
         ]
 
-    def build_and_upload(self, name, version, recipe_dir, options=None):
-        ref = f"{name}/{version}"
+    def export_recipes(self):
+        """Export every bundled recipe (with its patched conandata.yml) to the local cache.
 
-        if not self.a.force_build:
-            package_id = conan_package_id(
-                recipe_dir, name, version, self.profile_path, self.a.cppstd, options
+        The graphs built below then resolve every package from these exports,
+        never from a remote recipe.
+        """
+        exported = set()
+        for name, version, folder, _options in self.pkg_list:
+            if (name, version) in exported:
+                continue
+            exported.add((name, version))
+            result = subprocess.run(
+                ["conan", "export", str(self._recipe_dir(name, folder)), "--version", version],
+                capture_output=True, text=True,
             )
-            if package_id and conan_package_exists(name, version, package_id, self.a.remote_name):
-                print(f"  {ref}:{package_id[:12]} already in Artifactory — skipping build.")
-                return
+            if result.returncode != 0:
+                sys.exit(f"ERROR: conan export {name}/{version} failed:\n{result.stderr.strip()}")
+            print(f"  {name}/{version}")
 
-        print(f"  Exporting {ref} ...")
-        subprocess.run(
-            ["conan", "export", str(recipe_dir), "--version", version],
-            check=True,
-        )
-        cmd = [
-            "conan", "create", str(recipe_dir),
-            "--version", version,
+    def build_and_upload(self, name, version, options=None):
+        """Build the dependency graph of one packages.yml entry and upload it.
+
+        Conan decides which binaries the graph needs — including dependencies
+        with non-default options set by their consumers, and build tools — then
+        downloads the ones Artifactory already has and builds the rest. Every
+        recipe in the graph, and every binary that was built or was only in the
+        local cache, is uploaded; `conan upload` skips what the remote already has.
+        """
+        ref = f"{name}/{version}"
+        common = [
+            f"--requires={ref}", "-r", self.a.remote_name,
             *self._profile_args(),
-            "--build", "missing",
-            "--test-folder", "",
             *conan_option_args(name, options),
-            *_extra_conf_args(name),
+            *_extra_conf_args(),
+            "--build=*" if self.a.force_build else "--build=missing",
         ]
         if options:
             print(f"  Options: {options}")
-        print(f"  Building {ref} ...")
-        result = subprocess.run(cmd)
-        if result.returncode == 6:
-            print(f"  WARNING: {ref} skipped — invalid configuration for this platform.")
-            return
-        if result.returncode != 0:
-            raise subprocess.CalledProcessError(result.returncode, result.args)
-        print(f"  Uploading {ref} ...")
-        subprocess.run(
-            ["conan", "upload", ref, "--remote", self.a.remote_name, "--confirm"],
-            check=True,
-        )
+
+        if not self.a.force_build:
+            info = conan_json(["conan", "graph", "info", *common, "--format=json"])
+            if info is not None:
+                statuses = {node.get("binary") for nid, node in info["graph"]["nodes"].items()
+                            if nid != "0"}
+                if "Invalid" in statuses:
+                    print(f"  WARNING: {ref} skipped — invalid configuration for this profile.")
+                    return
+                if not statuses & {"Build", "Cache"}:
+                    print(f"  {ref}: every binary already in Artifactory — nothing to build.")
+                    return
+
+        with tempfile.TemporaryDirectory(prefix="deploy-") as tmp:
+            graph_file = Path(tmp) / "graph.json"
+            pkglist_file = Path(tmp) / "pkglist.json"
+
+            print(f"  Building {ref} and its dependencies ...")
+            # --output-folder keeps the generated conanbuild.sh/conanrun.sh
+            # etc. out of the current directory; nothing here needs them.
+            result = subprocess.run(
+                ["conan", "install", *common, f"--output-folder={tmp}",
+                 "--format=json", f"--out-file={graph_file}"]
+            )
+            if result.returncode == 6:
+                print(f"  WARNING: {ref} skipped — invalid configuration for this profile.")
+                return
+            if result.returncode != 0:
+                raise subprocess.CalledProcessError(result.returncode, result.args)
+
+            subprocess.run(
+                ["conan", "list", f"--graph={graph_file}", "--graph-recipes=*",
+                 "--graph-binaries=build", "--graph-binaries=cache",
+                 "--format=json", f"--out-file={pkglist_file}"],
+                check=True,
+            )
+            print(f"  Uploading {ref} and its dependencies ...")
+            subprocess.run(
+                ["conan", "upload", f"--list={pkglist_file}",
+                 "--remote", self.a.remote_name, "--confirm"],
+                check=True,
+            )
 
     # -- test project --------------------------------------------------------
 
@@ -361,6 +416,7 @@ class Deployer:
             sys.exit("ERROR: Manifest is empty — run fetch.py first.")
 
         print(f"=== Deploying {len(self.pkg_list)} packages "
+              f"({len(self.top_level)} packages.yml entries) "
               f"across {len(self.profile_paths)} profile(s) ===")
 
         if not self.a.no_mirror:
@@ -370,14 +426,14 @@ class Deployer:
                 self.upload_sources(name, version, self._recipe_dir(name, folder))
 
         if not self.a.no_build:
+            print("\n=== Exporting recipes ===")
+            self.export_recipes()
             for profile_path in self.profile_paths:
                 self.profile_path = profile_path
                 print(f"\n=== Building with profile: {profile_path} ===")
-                for name, version, folder, options in self.pkg_list:
+                for name, version, options in self.top_level:
                     print(f"\n=== {name}/{version} ===")
-                    self.build_and_upload(
-                        name, version, self._recipe_dir(name, folder), options or None
-                    )
+                    self.build_and_upload(name, version, options or None)
 
         if self.a.run_tests:
             for profile_path in self.profile_paths:
@@ -445,10 +501,11 @@ def main():
     g.add_argument("--no-mirror", action="store_true",
                    help="Skip source upload to Artifactory")
     g.add_argument("--no-build", action="store_true",
-                   help="Skip conan create and upload")
+                   help="Skip conan export, install and upload")
     g.add_argument("--force-build", action="store_true",
-                   help="Rebuild and re-upload even if the exact package_id "
-                        "already exists on the remote")
+                   help="Rebuild every package in each graph from source "
+                        "(conan install --build='*'), even binaries the remote "
+                        "already has")
 
     g = p.add_argument_group("Testing")
     g.add_argument("--run-tests", action="store_true",
