@@ -1,0 +1,25 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Conan Center refs in packages.yml (name/version or name/version:folder). A trailing '# renovate: keep' comment is captured as depType 'keep'.",
+      "managerFilePatterns": ["/(^|/)packages\\.ya?ml$/"],
+      "matchStrings": [
+        "\\n[ \\t]*- ref:[ \\t]*(?<depName>[a-zA-Z0-9_.+\\-]+)/(?<currentValue>[^\\s:#@]+)(?::[^\\s#]*)?[ \\t]*(?:#[ \\t]*renovate:[ \\t]*(?<depType>keep))?"
+      ],
+      "datasourceTemplate": "conan",
+      "packageNameTemplate": "{{depName}}/{{currentValue}}@_/_",
+      "versioningTemplate": "loose"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Refs marked '# renovate: keep' in packages.yml are kept on purpose (e.g. an older version next to a newer one) - never propose upgrades for them.",
+      "matchFileNames": ["**/packages.{yml,yaml}", "packages.{yml,yaml}"],
+      "matchDepTypes": ["keep"],
+      "enabled": false
+    }
+  ]
+}

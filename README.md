@@ -29,6 +29,7 @@ Disconnected machine          Connected machine        Disconnected machine
 | Conan 2.1+ | disconnected machine with Artifactory |
 | CMake 3.16+, GCC 9+ | disconnected machine (to build packages) |
 | Docker + Docker Compose | disconnected machine (to run Artifactory) |
+| Node.js 22+ (`npx`), `jq` | connected machine (optional — to check for updates with Renovate) |
 
 ```bash
 pip install pyyaml
@@ -40,6 +41,8 @@ pip install pyyaml
 
 ```
 packages.yml              # packages to provision (edit this)
+renovate.json             # Renovate config: checks packages.yml for newer versions
+renovate-airgap.js        # same, but looks versions up in the local CCI clone (air-gapped side)
 profiles/
   linux-x86_64-gcc-cxx17  # default Conan build profile
 scripts/
@@ -236,6 +239,105 @@ Use `name/version:folder` to pin a specific recipe folder:
 ```yaml
   - ref: cmake/3.31.12:binary
 ```
+
+---
+
+## Checking for newer versions (Renovate)
+
+[`renovate.json`](renovate.json) teaches [Renovate](https://docs.renovatebot.com/)
+to read the `- ref:` lines in `packages.yml`.  It looks up the latest version
+of each package in conan-center-index's `recipes/<name>/config.yml` on
+GitHub — the same list `fetch.py` picks versions from.  Renovate also checks
+`test_project/conanfile.txt`, `docker-compose.yml` and the `Dockerfile`.
+
+### Running it locally
+
+On a connected machine, from the repository root:
+
+```bash
+RENOVATE_CONFIG_FILE=renovate.json LOG_LEVEL=warn \
+  npx -y renovate@41 --platform=local --dry-run=lookup \
+    --onboarding=false --require-config=ignored \
+    --report-type=file --report-path=renovate-report.json
+
+jq -r '.repositories[].packageFiles[][] | .packageFile as $f | .deps[]
+       | select(.updates | length > 0)
+       | "\($f): \(.depName) \(.currentValue) -> \(.updates | map("\(.newValue) (\(.updateType))") | join(", "))"' \
+   renovate-report.json
+```
+
+Example output:
+
+```
+packages.yml: cmake 3.31.12 -> 4.4.4 (major)
+docker-compose.yml: postgres 15-alpine -> 18-alpine (major)
+```
+
+This only reports — `--dry-run=lookup` changes no files and opens no pull
+requests.  `--require-config=ignored` makes Renovate use the
+`RENOVATE_CONFIG_FILE` given on the command line, so uncommitted edits to
+`renovate.json` are picked up too.
+
+Renovate's lookups go through the GitHub API, which allows 60 unauthenticated
+requests per hour.  That is plenty for this repository; if you hit the limit,
+set `GITHUB_COM_TOKEN` to a GitHub token (no scopes needed).
+
+### Running it in the air-gapped environment
+
+`renovate.json` looks versions up on GitHub, which isn't reachable from the
+air-gapped side.  [`renovate-airgap.js`](renovate-airgap.js) reuses it but
+reads each package's versions from `recipes/<name>/config.yml` in the local
+conan-center-index clone instead, so it needs no network at all.  It answers
+*"which `packages.yml` entries can I upgrade with the recipes I have here?"* —
+to see newer versions, bring in a newer CCI snapshot first.  Only
+`packages.yml` is checked; the Docker images and `test_project/conanfile.txt`
+need registries that aren't reachable from there.
+
+The clone must be inside the repository, because Renovate refuses to read
+files outside it.  The default is `bundle/conan-center-index`; set
+`CCI_PATH` (relative to the repository root) for another location under it.
+
+With the Renovate Docker image (Renovate 41 or newer — check with
+`docker run --rm <image> --version`), from the repository root:
+
+```bash
+docker run --rm -v "$PWD":/usr/src/app -w /usr/src/app \
+    --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -e RENOVATE_CONFIG_FILE=/usr/src/app/renovate-airgap.js -e LOG_LEVEL=warn \
+    <your-registry>/renovate/renovate:41 \
+    --platform=local --dry-run=lookup --onboarding=false --require-config=ignored \
+    --report-type=file --report-path=renovate-report.json
+```
+
+then print the result with the same `jq` command as above.  With Renovate
+installed directly, it's the command from [Running it locally](#running-it-locally)
+with `RENOVATE_CONFIG_FILE=renovate-airgap.js`.  `--user` lets the container
+write `renovate-report.json` into your checkout.
+
+### Keeping an older version on purpose
+
+Renovate proposes an upgrade for every ref that isn't on the latest version,
+including an older version you list next to a newer one on purpose.  End such
+a line with `# renovate: keep` to exclude it:
+
+```yaml
+  - ref: boost/1.90.0   # renovate: keep
+  - ref: boost/1.91.0
+```
+
+### Dependencies
+
+Renovate only sees the packages listed in `packages.yml`.  Their dependencies
+are picked by `fetch.py` from the local conan-center-index clone, so those
+stay up to date by updating the clone before running `fetch.py`:
+
+```bash
+git -C bundle/conan-center-index fetch --depth=1 origin master
+git -C bundle/conan-center-index reset --hard origin/master
+```
+
+(A plain `git pull` refuses to merge into this shallow clone.  The `reset`
+discards local changes in the clone, which it shouldn't have.)
 
 ---
 

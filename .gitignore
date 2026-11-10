@@ -30,3 +30,6 @@ recipes/
 
 # Claude session files
 .claude/
+
+# Renovate report (see README: Checking for newer versions)
+renovate-report.json
