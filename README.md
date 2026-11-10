@@ -283,12 +283,39 @@ Use `name/version:folder` to pin a specific recipe folder:
   - ref: cmake/3.31.12:binary
 ```
 
+### Versions for supported releases (`frozen:`)
+
+`packages:` holds the current versions; Renovate proposes upgrades for them.
+Older versions that still-supported software releases need go in the
+`frozen:` list.  Both lists are provisioned, but Renovate never touches
+`frozen:`:
+
+```yaml
+packages:
+  - ref: boost/1.91.0
+
+frozen:
+  - ref: boost/1.90.0
+    options:
+      bzip2: false
+  - ref: boost/1.90.0
+```
+
+Before upgrading a version a release still uses, add it to `frozen:`;
+Renovate then moves `packages:` forward while that version stays
+provisioned.  Remove a `frozen:` entry once no supported release uses it any
+more.  A version listed in both lists is resolved and built once.  Keep
+`packages:` above `frozen:`: Renovate updates the first matching line in the
+file.
+
 ---
 
 ## Checking for newer versions (Renovate)
 
 [`renovate.json`](renovate.json) teaches [Renovate](https://docs.renovatebot.com/)
-to read the `- ref:` lines in `packages.yml`.  It looks up the latest version
+to read the `- ref:` lines in the `packages:` section of `packages.yml` (never
+`frozen:`, see [Versions for supported releases](#versions-for-supported-releases-frozen)).
+It looks up the latest version
 of each package in conan-center-index's `recipes/<name>/config.yml` on
 GitHub — the same list `fetch.py` picks versions from.  Renovate also checks
 `test_project/conanfile.txt`, `docker-compose.yml` and the `Dockerfile`.
@@ -356,17 +383,6 @@ then print the result with the same `jq` command as above.  With Renovate
 installed directly, it's the command from [Running it locally](#running-it-locally)
 with `RENOVATE_CONFIG_FILE=renovate-airgap.js`.  `--user` lets the container
 write `renovate-report.json` into your checkout.
-
-### Keeping an older version on purpose
-
-Renovate proposes an upgrade for every ref that isn't on the latest version,
-including an older version you list next to a newer one on purpose.  End such
-a line with `# renovate: keep` to exclude it:
-
-```yaml
-  - ref: boost/1.90.0   # renovate: keep
-  - ref: boost/1.91.0
-```
 
 ### Dependencies
 

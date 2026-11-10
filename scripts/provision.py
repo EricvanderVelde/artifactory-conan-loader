@@ -180,10 +180,17 @@ def conan_profile_args(profile, cppstd=None):
 # ---------------------------------------------------------------------------
 
 def load_packages_file(path):
-    """Parse packages.yml and return list of (name, version, folder, options)."""
+    """Parse packages.yml: the `packages:` list plus the `frozen:` list.
+
+    Returns a list of (name, version, folder, options) without duplicates, so a
+    version listed in both is resolved and built once.
+    """
     data = yaml.safe_load(Path(path).read_text()) or {}
-    specs = []
-    for entry in data.get("packages", []):
+    frozen = data.get("frozen") or []
+    if not isinstance(frozen, list):
+        sys.exit(f"ERROR: 'frozen' in {path} must be a list of refs, like 'packages'.")
+    specs, seen = [], set()
+    for entry in [*(data.get("packages") or []), *frozen]:
         ref = entry.get("ref", "")
         raw_opts = entry.get("options") or {}
         folder = None
@@ -193,5 +200,8 @@ def load_packages_file(path):
             sys.exit(f"ERROR: Invalid ref '{ref}' in {path}. Expected name/version.")
         name, version = ref.split("/", 1)
         options = {str(k): v for k, v in raw_opts.items()}
-        specs.append((name, version, folder, options))
+        key = (name, version, folder, tuple(sorted(options.items())))
+        if key not in seen:
+            seen.add(key)
+            specs.append((name, version, folder, options))
     return specs

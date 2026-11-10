@@ -4,22 +4,16 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Conan Center refs in packages.yml (name/version or name/version:folder). A trailing '# renovate: keep' comment is captured as depType 'keep'.",
+      "description": "Conan Center refs in the `packages:` section of packages.yml (name/version or name/version:folder). The `frozen:` section is never touched.",
       "managerFilePatterns": ["/(^|/)packages\\.ya?ml$/"],
+      "matchStringsStrategy": "recursive",
       "matchStrings": [
-        "\\n[ \\t]*- ref:[ \\t]*(?<depName>[a-zA-Z0-9_.+\\-]+)/(?<currentValue>[^\\s:#@]+)(?::[^\\s#]*)?[ \\t]*(?:#[ \\t]*renovate:[ \\t]*(?<depType>keep))?"
+        "(?:^|\\n)packages:[^\\n]*\\n(?:[ \\t#][^\\n]*\\n|\\n)*",
+        "\\n[ \\t]*- ref:[ \\t]*(?<depName>[a-zA-Z0-9_.+\\-]+)/(?<currentValue>[^\\s:#@]+)"
       ],
       "datasourceTemplate": "conan",
       "packageNameTemplate": "{{depName}}/{{currentValue}}@_/_",
       "versioningTemplate": "loose"
-    }
-  ],
-  "packageRules": [
-    {
-      "description": "Refs marked '# renovate: keep' in packages.yml are kept on purpose (e.g. an older version next to a newer one) - never propose upgrades for them.",
-      "matchFileNames": ["**/packages.{yml,yaml}", "packages.{yml,yaml}"],
-      "matchDepTypes": ["keep"],
-      "enabled": false
     }
   ]
 }

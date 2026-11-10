@@ -4,12 +4,17 @@
 #   python3 scripts/fetch.py --packages-file packages.yml --cci-path /path/to/conan-center-index
 #   python3 scripts/deploy.py --bundle-dir bundle/
 #
-# ref format:  name/version  or  name/version:recipe-folder
+# Two lists, both provisioned:
 #
-# Renovate proposes version upgrades for every ref below.  End a ref line
-# with "# renovate: keep" to exclude it, e.g. for an older version that is
-# kept on purpose next to a newer one:
-#   - ref: boost/1.90.0   # renovate: keep
+#   packages:  the current versions.  Renovate proposes upgrades for these.
+#   frozen:    older versions that supported software releases still need.
+#              Renovate never touches them.  Remove an entry once no
+#              supported release uses it any more.
+#
+# A version listed in both is resolved and built only once.  Keep packages:
+# above frozen: — Renovate updates the first matching line in the file.
+#
+# ref format:  name/version  or  name/version:recipe-folder
 #
 # options:
 #   Only list options you want to override.  Everything not mentioned here
@@ -40,10 +45,6 @@ packages:
   #- ref: spdlog/1.17.0
   #  options:
   #    use_std_fmt: true
-  - ref: boost/1.90.0   # renovate: keep
-    options:
-      bzip2: false
-  - ref: boost/1.90.0   # renovate: keep
   - ref: boost/1.91.0
   # - ref: zlib/1.3.2
   # - ref: abseil/20260107.1
@@ -86,3 +87,10 @@ packages:
   #     with_zipkin: true
   #     with_prometheus: true              # adds prometheus-cpp
   #     with_gsl: true                     # adds ms-gsl
+
+frozen:
+
+  - ref: boost/1.90.0
+    options:
+      bzip2: false
+  - ref: boost/1.90.0
