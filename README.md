@@ -11,7 +11,7 @@ Disconnected machine          Connected machine        Disconnected machine
 ──────────────────────        ─────────────────        ────────────────────
 1. fetch.py                                            3. deploy.py
    • reads local CCI             2. download_sources.py    • uploads sources
-   • resolves dep tree   ──────►    • curl downloads   ──► • patches recipes
+   • conan resolves deps ──────►    • curl downloads   ──► • patches recipes
    • copies recipes               • git clone+archive      • conan create
    • generates                                             • conan upload
      download_sources.{json,py}                            • (run tests)
@@ -25,8 +25,8 @@ Disconnected machine          Connected machine        Disconnected machine
 |---|---|
 | Python 3.10+ with `pyyaml` | disconnected machine |
 | `git` | disconnected machine (to read local CCI) |
+| Conan 2 (tested with 2.34) | disconnected machine (fetch.py resolves dependencies with it; deploy.py builds with it) |
 | `python3`, `curl`, `git` | connected machine (to run download script) |
-| Conan 2.1+ | disconnected machine with Artifactory |
 | CMake 3.16+, GCC 9+ | disconnected machine (to build packages) |
 | Docker + Docker Compose | disconnected machine (to run Artifactory) |
 | Node.js 22+ (`npx`), `jq` | connected machine (optional — to check for updates with Renovate) |
@@ -113,16 +113,39 @@ What the script produces in `bundle/`:
 
 ### Dependency resolution
 
-You only need to list the packages you want in `packages.yml`.  All
-transitive dependencies are discovered automatically by analysing each
-recipe's `conanfile.py`.  Options you set also gate dependency resolution:
-setting `with_otlp_grpc: false` means the gRPC stack is not included.
+You only need to list the packages you want in `packages.yml`.  Conan itself
+resolves all transitive dependencies: `fetch.py` registers the CCI clone as a
+[local-recipes-index](https://docs.conan.io/2/devops/devops_local_recipes_index.html)
+remote in a throwaway `CONAN_HOME` and runs `conan graph info` for every
+`packages.yml` entry.  No network access is needed, and your own Conan cache,
+remotes and profiles are not touched.
+
+Because Conan evaluates each recipe for real, the bundle contains exactly the
+graph `conan create` will build — one version of each dependency per graph,
+with options, settings and version-specific requirements all taken into
+account.  Options you set also shape the graph: setting
+`with_otlp_grpc: false` means the gRPC stack is not included.
+
+The graph depends on the build profile (OS, compiler, C++ standard), so
+resolve for the same profiles you deploy with:
+
+```bash
+python3 scripts/fetch.py --packages-file packages.yml --cci-path ~/cci \
+    --profile linux-x86_64-gcc-cxx17 --profile linux-x86_64-gcc-cxx20
+```
+
+`--profile` takes a path or a file name under `profiles/`.  Without it,
+`fetch.py` uses `$CONAN_PROFILE`, or else every profile under `profiles/`.
+With several profiles the bundle holds the union of all their graphs.
 
 Every package listed at the top level of `packages.yml` is automatically
-pinned to the version you gave it, so transitive requirements (e.g. a test
-framework's `cmake/[>=3.16]` build requirement) reuse that version instead of
-picking the newest one available in CCI.  Listing the same package twice with
-two different versions is ambiguous, so it's left unpinned in that case.
+pinned to the version you gave it, so transitive requirements (e.g. a
+`cmake/[>=3.16]` build requirement) reuse that version instead of picking
+the newest one available in CCI.  Listing the same package twice with two
+different versions is ambiguous, so it's left unpinned in that case.
+Pinning uses a partial Conan lockfile: a pin only applies where a recipe's
+version range includes it, and `fetch.py` warns about every range that
+excludes it.
 
 ```bash
 # Pin a transitive dependency that isn't listed directly in packages.yml
@@ -339,6 +362,22 @@ git -C bundle/conan-center-index reset --hard origin/master
 (A plain `git pull` refuses to merge into this shallow clone.  The `reset`
 discards local changes in the clone, which it shouldn't have.)
 
+Conan always picks the newest version a recipe allows, so a dependency only
+stays behind when the recipe that requires it asks for an exact version or a
+range that excludes newer ones.  Every `fetch.py` run ends with a report of
+those, offline, on either side of the air gap:
+
+```
+=== Newer versions in conan-center-index ===
+  cmake        3.31.12  → 4.4.4   listed in packages.yml (Renovate reports it)
+  protobuf     6.33.5   → 7.36.2  required as: grpc/1.84.0 → protobuf/[>=5.27.0 <7], ...
+  nlohmann_json 3.11.3  → 3.12.0  required as: opentelemetry-cpp/1.26.0 → nlohmann_json/3.11.3
+```
+
+`packages.yml` can't change those — a `--pin` only applies inside the range a
+recipe allows.  They move when a later CCI snapshot brings newer recipes, so
+compare the report before and after updating the clone.
+
 ---
 
 ## Build profile
@@ -388,9 +427,15 @@ bash test_project/build.sh
 The URL passed to `--cci-url` is unreachable.  Check the URL and that git
 credentials are configured if the server requires authentication.
 
-**`No sources entry for version X`** during fetch  
-The version exists in `config.yml` but has no `conandata.yml` entry.  This
-can happen with very new CCI releases.  Use `--pin name=older-version`.
+**`X has no sources entry`** or **`not found in CCI config.yml`** during fetch  
+The local CCI clone doesn't know that version — usually because the clone is
+older than the version you asked for.  Update the clone (see
+[Dependencies](#dependencies)), or pick a version from the listed ones.
+
+**`conan graph info ... failed`** during fetch  
+Conan could not resolve the graph, e.g. because of a version conflict between
+two recipes or a `--pin` of a version that isn't in CCI.  Conan's own error
+message follows the line.
 
 **`ERROR: Source not found in bundle`** during deploy  
 A source tarball is missing from `bundle/sources/`.  Re-run

@@ -14,7 +14,7 @@
 # options:
 #   Only list options you want to override.  Everything not mentioned here
 #   uses the recipe's own default_options.  Setting an option to false also
-#   prevents the dependency it guards from being pulled in by --auto-deps.
+#   drops the dependencies it guards from the resolved graph.
 #
 # opentelemetry-cpp option reference (defaults shown):
 #   shared: false           — build as static library

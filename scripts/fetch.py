@@ -2,8 +2,10 @@
 """
 Phase 1 — Analyse packages.yml and generate a download script.
 
-Run this on the disconnected machine, which only needs access to a local
-conan-center-index clone.  The script resolves the full dependency tree,
+Run this on the disconnected machine, which only needs a local
+conan-center-index clone and Conan 2.  Conan itself resolves the full
+dependency graph for every build profile (the clone serves as a
+local-recipes-index remote in a throwaway CONAN_HOME).  The script then
 copies all required recipe files into the bundle, and writes a data file
 (bundle/download_sources.json) listing every file that needs to be
 downloaded, alongside the generic downloader script that reads it.
@@ -42,11 +44,13 @@ Environment variables:
 """
 
 import argparse
+import functools
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -57,14 +61,115 @@ except ImportError:
 sys.path.insert(0, str(Path(__file__).parent))
 from provision import (
     CCI_DEFAULT_URL,
-    _ver_tuple, version_in_range,
-    extract_default_options, extract_raw_requires, parse_dep_ref,
     walk_sources, _iter_git_sources, source_filename,
-    _parse_conandata_sources,
+    conan_option_args,
     load_packages_file,
 )
 
-VENDOR_SOURCES_DIR = Path(__file__).resolve().parent.parent / "vendor" / "sources"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+VENDOR_SOURCES_DIR = REPO_ROOT / "vendor" / "sources"
+PROFILES_DIR = REPO_ROOT / "profiles"
+
+
+def _version_items(version):
+    items = []
+    for part in str(version).split("+", 1)[0].split("."):
+        try:
+            items.append(int(part))
+        except ValueError:
+            items.append(part)
+    while items and items[-1] == 0:
+        items.pop()
+    return items
+
+
+def version_cmp(a, b):
+    """Compare two versions the way Conan orders them: item by item, numerically
+    where both items are numbers, as text otherwise; trailing zeros ignored.
+    (Conan's pre-release/build qualifiers aren't modelled — CCI doesn't use them.)
+    """
+    ia, ib = _version_items(a), _version_items(b)
+    for x, y in zip(ia, ib):
+        if x == y:
+            continue
+        try:
+            return -1 if x < y else 1
+        except TypeError:
+            return -1 if str(x) < str(y) else 1
+    return (len(ia) > len(ib)) - (len(ia) < len(ib))
+
+
+def _opts_key(options):
+    """Hashable, order-independent form of an options dict."""
+    return tuple(sorted((options or {}).items()))
+
+
+def resolve_profile(name):
+    """A profile path as given, else a file of that name under profiles/."""
+    for candidate in (Path(name), PROFILES_DIR / name):
+        if candidate.is_file():
+            return candidate.resolve()
+    sys.exit(f"ERROR: Profile not found: {name} (looked for it as a path and under {PROFILES_DIR})")
+
+
+class ConanResolver:
+    """Resolve dependency graphs with Conan itself, from the local CCI clone.
+
+    The clone is registered as a local-recipes-index remote in a throwaway
+    CONAN_HOME, so resolving needs no network access and never touches the
+    user's own Conan cache, remotes, profiles or settings. Conan evaluates
+    each recipe's requirements() for real — version-specific branches,
+    options, settings, <host_version>, f-strings — and picks one version per
+    package for the whole graph, the same graph `conan create` will build.
+    """
+
+    REMOTE = "cci"
+
+    def __init__(self, cci_path):
+        self._home = tempfile.TemporaryDirectory(prefix="fetch-conan-home-")
+        self.env = {**os.environ, "CONAN_HOME": self._home.name}
+        self.lockfile = None
+        self._conan("remote", "remove", "conancenter", check=False)
+        self._conan("remote", "add", self.REMOTE, str(Path(cci_path).resolve()),
+                    "--type=local-recipes-index")
+
+    def _conan(self, *args, check=True):
+        try:
+            result = subprocess.run(["conan", *args], env=self.env,
+                                    capture_output=True, text=True)
+        except FileNotFoundError:
+            sys.exit("ERROR: fetch.py needs Conan 2 (tested with 2.34) on PATH to resolve dependencies.\n"
+                     "  Install it with:  pip install conan")
+        if check and result.returncode != 0:
+            sys.exit(f"ERROR: `conan {' '.join(args)}` failed (exit {result.returncode}):\n"
+                     f"{result.stderr.strip()}")
+        return result
+
+    def pin(self, pins):
+        """Pin versions through a partial lockfile.
+
+        A requirement whose version range includes the pinned version resolves
+        to it; one whose range excludes it resolves as if unpinned.
+        """
+        if not pins:
+            return
+        self.lockfile = Path(self._home.name) / "pins.lock"
+        args = []
+        for name, version in sorted(pins.items()):
+            args += [f"--requires={name}/{version}", f"--build-requires={name}/{version}"]
+        self._conan("lock", "add", *args, f"--lockfile-out={self.lockfile}")
+
+    def graph(self, name, version, options, profile):
+        """Return the nodes of the resolved graph for name/version, keyed by node id."""
+        cmd = [
+            "graph", "info", f"--requires={name}/{version}", "-r", self.REMOTE,
+            f"--profile:host={profile}", f"--profile:build={profile}",
+            *conan_option_args(name, options),
+            "--format=json",
+        ]
+        if self.lockfile:
+            cmd += [f"--lockfile={self.lockfile}", "--lockfile-partial"]
+        return json.loads(self._conan(*cmd).stdout)["graph"]["nodes"]
 
 
 def _vendored_tarball(name, version):
@@ -104,8 +209,9 @@ class Fetcher:
                 check=True,
             )
 
+        self.profiles = [resolve_profile(p) for p in args.profile]
+
         self._config_cache: dict = {}
-        self._sources_cache: dict = {}
         self._copied: set = set()  # (name, folder) recipes refreshed from CCI this run
         self.pins: dict = {}
         for pin in (args.pin or []):
@@ -125,18 +231,6 @@ class Fetcher:
             self._config_cache[name] = yaml.safe_load(text) or {} if text else {}
         return self._config_cache[name]
 
-    def _versions_with_sources(self, name, folder):
-        key = (name, folder)
-        if key not in self._sources_cache:
-            # Read from CCI, not from a copy in recipes_dir: a copy left over
-            # from an earlier run against an older CCI checkout may lack
-            # versions the current checkout has.
-            text = self._cci_read_optional(f"recipes/{name}/{folder}/conandata.yml")
-            self._sources_cache[key] = _parse_conandata_sources(text) if text else None
-        return self._sources_cache[key]
-
-    # -- version picking -----------------------------------------------------
-
     def _auto_folder(self, name, version):
         versions = self._fetch_config(name).get("versions", {})
         if version not in versions:
@@ -145,25 +239,6 @@ class Fetcher:
                 f"  Available: {sorted(versions.keys())}"
             )
         return versions[version]["folder"]
-
-    def pick_version(self, dep_name, range_spec):
-        all_versions = self._fetch_config(dep_name).get("versions", {})
-        if dep_name in self.pins:
-            pinned = self.pins[dep_name]
-            if version_in_range(pinned, range_spec) and pinned in all_versions:
-                return pinned, all_versions[pinned]["folder"]
-            print(f"  WARNING: Pin {dep_name}={pinned} ignored — doesn't satisfy {range_spec}.")
-        candidates = sorted(
-            [v for v in all_versions if version_in_range(v, range_spec)],
-            key=_ver_tuple,
-            reverse=True,
-        )
-        for v in candidates:
-            folder = all_versions[v]["folder"]
-            with_sources = self._versions_with_sources(dep_name, folder)
-            if with_sources is None or v in with_sources:
-                return v, folder
-        return None, None
 
     # -- recipe copying ------------------------------------------------------
 
@@ -191,46 +266,139 @@ class Fetcher:
     # -- dependency resolution -----------------------------------------------
 
     def resolve_packages(self, specs):
-        order = []
-        resolved = set()
-        visiting = set()  # cycle detection
+        """Resolve every spec under every profile with Conan; return the merged build order.
 
-        def visit(name, version, folder, options=None, depth=0, label=None):
-            indent = "  " * depth
-            ref = f"{name}/{version}"
-            # Keyed on options too, so multiple configurations of the same
-            # name/version (e.g. two packages.yml entries for boost/1.90.0
-            # with different options) are each resolved and kept, instead of
-            # the second being silently dropped as "already resolved".
-            key = (ref, tuple(sorted((options or {}).items())))
-            line = label or ref
-            if key in resolved:
-                return  # already printed and fully resolved elsewhere — no need to repeat it
-            if key in visiting:
-                print(f"{indent}{line}  (circular — already resolving, skipped)")
-                return
-            visiting.add(key)
-            print(f"{indent}{line}")
-            recipe_dir, actual_folder = self.copy_recipe(name, version, folder)
-            conanfile_path = recipe_dir / "conanfile.py"
-            if conanfile_path.exists():
-                text = conanfile_path.read_text()
-                filter_opts = {**extract_default_options(text), **(options or {})}
-                for dep_ref, _ in extract_raw_requires(text, options=filter_opts):
-                    dep_name, dep_range = parse_dep_ref(dep_ref)
-                    best, best_folder = self.pick_version(dep_name, dep_range)
-                    if best is None:
-                        print(f"{indent}  WARNING: No version of {dep_name} satisfies {dep_range} — skipping.")
-                        continue
-                    visit(dep_name, best, best_folder, options=None, depth=depth + 1,
-                          label=f"{dep_name}: {dep_range}  →  {best}")
-            visiting.discard(key)
-            resolved.add(key)
-            order.append((name, version, actual_folder, options))
+        Each packages.yml entry is resolved as its own graph: two versions of
+        one package, or one version with two option sets, can't share a graph.
+        The graphs are merged into one list in dependency order, keyed on
+        (name, version, options). Only a top-level entry carries options (the
+        ones from packages.yml); every dependency is keyed with none.
+        """
+        resolver = ConanResolver(self.cci_path)
+        resolver.pin(self.pins)
 
+        edges: dict = {}               # key -> [dependency keys], in first-seen order
+        folders: dict = {}             # key -> explicit recipe folder (top-level refs only)
+        resolved_versions: dict = {}   # name -> {versions}, for the pin check below
+
+        self.top_keys = set()          # entries listed in packages.yml
+        # (name, version) -> {(requirer "name/version", requirement as written)},
+        # for report_newer_versions()
+        self.required_by: dict = {}
         for name, version, folder, options in specs:
-            visit(name, version, folder, options)
-        return order
+            top_key = (name, version, _opts_key(options))
+            self.top_keys.add(top_key)
+            if folder:
+                config_folder = self._auto_folder(name, version)
+                if folder != config_folder:
+                    sys.exit(f"ERROR: {name}/{version}:{folder} — CCI config.yml maps this "
+                             f"version to folder '{config_folder}', and Conan resolves with that.")
+                folders[top_key] = folder
+            else:
+                self._auto_folder(name, version)  # clear error if the version isn't in CCI
+
+            for profile in self.profiles:
+                nodes = resolver.graph(name, version, options, profile)
+                top_ids = {i for i in nodes["0"].get("dependencies", {})
+                           if nodes[i]["name"] == name and nodes[i]["context"] == "host"}
+
+                def key_of(nid):
+                    n = nodes[nid]
+                    return top_key if nid in top_ids else (n["name"], str(n["version"]), ())
+
+                graph_keys = set()
+                for nid, node in nodes.items():
+                    if nid == "0":
+                        continue
+                    key = key_of(nid)
+                    graph_keys.add(key)
+                    resolved_versions.setdefault(node["name"], set()).add(str(node["version"]))
+                    deps = edges.setdefault(key, [])
+                    for dep_id, dep in node.get("dependencies", {}).items():
+                        dep_key = key_of(dep_id)
+                        if dep_key != key and dep_key not in deps:
+                            deps.append(dep_key)
+                        if dep.get("direct") and dep.get("require"):
+                            self.required_by.setdefault(dep_key[:2], set()).add(
+                                (f"{node['name']}/{node['version']}", dep["require"]))
+                    if node.get("binary") == "Invalid":
+                        print(f"  WARNING: {node['ref'].split('#')[0]} is an invalid "
+                              f"configuration for profile {profile.name}.")
+
+                opt_hint = f"  {options}" if options else ""
+                print(f"  {name}/{version}{opt_hint}  [{profile.name}]  →  "
+                      f"{len(graph_keys)} packages")
+
+        for pname, pver in sorted(self.pins.items()):
+            other = sorted(v for v in resolved_versions.get(pname, ()) if v != pver)
+            if other:
+                print(f"  WARNING: Pin {pname}={pver} not applied where a version range "
+                      f"excludes it — also resolved: {', '.join(other)}")
+
+        # Merge all graphs into one dependency-first order.
+        order, done = [], set()
+
+        def visit(key):
+            if key in done:
+                return
+            done.add(key)
+            for dep in edges.get(key, ()):
+                visit(dep)
+            order.append(key)
+
+        for key in list(edges):
+            visit(key)
+
+        pkg_list = []
+        for key in order:
+            name, version, opts = key
+            _recipe_dir, actual_folder = self.copy_recipe(name, version, folders.get(key))
+            pkg_list.append((name, version, actual_folder, dict(opts) or None))
+        return pkg_list
+
+    def report_newer_versions(self, pkg_list):
+        """List every package the CCI clone has a newer version of, and why it isn't used.
+
+        Renovate only sees packages.yml; this covers the dependencies too. A
+        dependency stays behind when a recipe that requires it asks for an
+        exact version or a range that excludes newer ones (shown as the
+        requirement Conan reports; once a version is settled for the graph,
+        Conan may show that version rather than the original range), or when
+        it is pinned. Only a newer recipe in a later CCI snapshot moves those.
+        """
+        top_names = {(n, v) for n, v, _opts in self.top_keys}
+        lines = []
+        for name, version in dict.fromkeys((n, v) for n, v, _f, _o in pkg_list):
+            versions = [v for v in self._fetch_config(name).get("versions", {})
+                        if "-" not in str(v)]  # Conan skips pre-releases by default
+            newest = max((str(v) for v in versions), key=functools.cmp_to_key(version_cmp),
+                         default=version)
+            if version_cmp(newest, version) <= 0:
+                continue
+            if (name, version) in top_names:
+                why = "listed in packages.yml (Renovate reports it)"
+            elif self.pins.get(name) == version:
+                why = "pinned (packages.yml or --pin)"
+            else:
+                # Per requiring recipe, a range says more than an exact version
+                # (e.g. grpc requires protobuf/[>=5.27.0 <7] as a library and
+                # protobuf/6.33.5 as its build tool, via <host_version>).
+                by_requirer: dict = {}
+                for requirer, req in self.required_by.get((name, version), ()):
+                    by_requirer.setdefault(requirer, set()).add(req)
+                reqs = []
+                for requirer, req_set in sorted(by_requirer.items()):
+                    ranges = {r for r in req_set if "[" in r}
+                    reqs += [f"{requirer} → {r}" for r in sorted(ranges or req_set)]
+                why = ("required as: " + ", ".join(reqs)
+                       if reqs else "required by a recipe in the graph")
+            lines.append(f"  {name:20} {version:14} → {newest:14} {why}")
+
+        print("\n=== Newer versions in conan-center-index ===")
+        if lines:
+            print("\n".join(lines))
+        else:
+            print("  None — every package is on the newest version in the CCI clone.")
 
     # -- download data generation ---------------------------------------------
 
@@ -351,6 +519,8 @@ class Fetcher:
         print("\n=== Generating download data ===")
         data_path, script_path = self.generate_download_data(pkg_list)
 
+        self.report_newer_versions(pkg_list)
+
         print(f"\n=== Done ===")
         print(f"  Recipes  : {self.recipes_dir}/")
         print(f"  Manifest : {manifest_path}")
@@ -395,15 +565,28 @@ def main():
                         "(skips cloning; takes precedence over --cci-url)")
 
     g = p.add_argument_group("Dependency resolution")
+    g.add_argument("--profile", metavar="NAME_OR_PATH", action="append",
+                   help="Conan profile to resolve the dependency graph for (a path, or "
+                        "a file name under profiles/). May be given multiple times; "
+                        "the bundle then holds the union of all graphs. Use the same "
+                        "profiles you deploy with. Default: $CONAN_PROFILE, or every "
+                        "profile under profiles/.")
     g.add_argument("--pin", metavar="name=version", action="append",
                    help="Pin a dependency to a specific version (may be repeated). "
                         "Every top-level PKG_SPEC/--packages-file ref is pinned "
                         "automatically; use --pin to override or to pin a "
-                        "transitive dependency that isn't listed directly.")
+                        "transitive dependency that isn't listed directly. A pin "
+                        "only applies where a version range includes it.")
 
     args = p.parse_args()
     if not args.packages and not args.packages_file:
         p.error("Provide at least one PKG_SPEC or --packages-file.")
+    if not args.profile:
+        env_profile = os.environ.get("CONAN_PROFILE")
+        args.profile = ([env_profile] if env_profile
+                        else sorted(str(f) for f in PROFILES_DIR.iterdir() if f.is_file()))
+        if not args.profile:
+            p.error(f"No --profile given and no profiles found under {PROFILES_DIR}.")
 
     Fetcher(args).run(args.packages)
 
