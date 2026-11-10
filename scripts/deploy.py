@@ -45,7 +45,7 @@ from provision import (
     art_exists, art_upload,
     _sha256_file, _file_checksums,
     walk_sources, _iter_git_sources, source_filename,
-    conan_option_args, conan_package_id, conan_package_exists,
+    conan_cppstd_args, conan_option_args, conan_package_id, conan_package_exists,
 )
 
 VENDOR_CERTS_DIR = Path(__file__).resolve().parent.parent / "vendor" / "certs"
@@ -213,10 +213,14 @@ class Deployer:
     # -- conan build & upload ------------------------------------------------
 
     def _profile_args(self):
+        # compiler.cppstd comes from the profile unless --cppstd overrides it,
+        # so profiles for different C++ standards really build different
+        # binaries (instead of all being forced to one standard and then
+        # skipped as "already in Artifactory").
         return [
             f"--profile:build={self.profile_path}",
             f"--profile:host={self.profile_path}",
-            "-s", f"compiler.cppstd={self.a.cppstd}",
+            *conan_cppstd_args(self.a.cppstd),
         ]
 
     def build_and_upload(self, name, version, recipe_dir, options=None):
@@ -277,8 +281,7 @@ class Deployer:
             [
                 "conan", "install", str(test_dir),
                 f"--output-folder={build_dir}",
-                f"--profile:build={self.profile_path}",
-                f"--profile:host={self.profile_path}",
+                *self._profile_args(),
                 "--build=missing",
                 "--remote", self.a.remote_name,
             ],
@@ -421,8 +424,9 @@ def main():
                         "'conan profile list' if that's unset.")
     g.add_argument("--remote-name", metavar="NAME",
                    default=os.environ.get("CONAN_REMOTE_NAME", "artifactory"))
-    g.add_argument("--cppstd", default="17", metavar="STD",
-                   help="C++ standard passed to conan create (default: 17)")
+    g.add_argument("--cppstd", default=None, metavar="STD",
+                   help="Override compiler.cppstd for every profile (e.g. 17, 20, "
+                        "gnu17). Default: use each profile's own compiler.cppstd.")
 
     g = p.add_argument_group("Source upload")
     g.add_argument("--sources-url", metavar="URL",

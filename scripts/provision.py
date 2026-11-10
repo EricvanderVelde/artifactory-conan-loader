@@ -503,8 +503,15 @@ def conan_option_args(name, options):
     return args
 
 
+def conan_cppstd_args(cppstd):
+    """`-s compiler.cppstd=...` override, or nothing to keep the profile's own value."""
+    return ["-s", f"compiler.cppstd={cppstd}"] if cppstd else []
+
+
 def conan_package_id(recipe_dir, name, version, profile_path, cppstd, options):
     """Return the package_id conan would build for this recipe+profile+options.
+
+    cppstd overrides the profile's compiler.cppstd; None keeps the profile's.
 
     None if it can't be determined (e.g. a dependency isn't resolvable yet) —
     callers should fall through to building in that case.
@@ -513,7 +520,7 @@ def conan_package_id(recipe_dir, name, version, profile_path, cppstd, options):
         "conan", "graph", "info", str(recipe_dir),
         "--version", version,
         f"--profile:build={profile_path}", f"--profile:host={profile_path}",
-        "-s", f"compiler.cppstd={cppstd}",
+        *conan_cppstd_args(cppstd),
         *conan_option_args(name, options),
         "--format=json",
     ]
