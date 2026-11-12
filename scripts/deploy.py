@@ -100,6 +100,8 @@ class Deployer:
         # The packages.yml entries, whose dependency graphs get built.
         self.top_level = [(p["name"], p["version"], p.get("options") or {})
                           for p in packages if p.get("top_level")]
+        # Conan conf lines from packages.yml's conf: list, for every build.
+        self.conf_args = [arg for line in data.get("conf") or [] for arg in ("-c:a", line)]
 
         # A name that isn't a file is passed on as is: Conan then looks it up
         # as a profile registered in its own home.
@@ -253,7 +255,8 @@ class Deployer:
         ref = f"{name}/{version}"
         if options:
             print(f"  Options: {options}")
-        common = [*self._profile_args(), "-r", self.a.remote_name, *_extra_conf_args()]
+        common = [*self._profile_args(), "-r", self.a.remote_name,
+                  *_extra_conf_args(), *self.conf_args]
 
         items = self._build_order(ref, name, options, common)
         if items is None:
@@ -438,6 +441,8 @@ class Deployer:
             if not self.top_level:
                 sys.exit("ERROR: manifest.yml marks no packages.yml entries (top_level) — it was "
                          "written by an older fetch.py.\n  Re-run fetch.py to rebuild the bundle.")
+            if self.conf_args:
+                print("\nConf from packages.yml (-c:a): " + ", ".join(self.conf_args[1::2]))
             print("\n=== Exporting recipes ===")
             self.export_recipes()
             for profile_path in self.profile_paths:

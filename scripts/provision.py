@@ -205,3 +205,13 @@ def load_packages_file(path):
             seen.add(key)
             specs.append((name, version, folder, options))
     return specs
+
+
+def load_build_conf(path):
+    """The `conf:` list of packages.yml: Conan conf lines deploy.py passes as
+    `-c:a` to every build, e.g. 'krb5/*:tools.build:cflags=["-std=gnu17"]'."""
+    conf = (yaml.safe_load(Path(path).read_text()) or {}).get("conf") or []
+    if not isinstance(conf, list) or not all(isinstance(c, str) and "=" in c for c in conf):
+        sys.exit(f"ERROR: 'conf' in {path} must be a list of Conan conf lines "
+                 f"(name=value, optionally pattern:name=value), quoted as strings.")
+    return conf

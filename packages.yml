@@ -94,3 +94,14 @@ frozen:
     options:
       bzip2: false
   - ref: boost/1.90.0
+
+# Extra Conan conf for building: deploy.py passes each line as -c:a to every
+# build (any profile).  Prefix a package pattern so a fix only affects that
+# package — it applies wherever the package appears as a dependency.
+conf:
+
+  # krb5 1.21.2 is old C that GCC 15's default (C23) rejects.
+  - 'krb5/*:tools.build:cflags=["-std=gnu17"]'
+  # Setting WARN_CFLAGS stops krb5's configure from adding its own -Werror
+  # flags; -Werror=discarded-qualifiers fails with glibc >= 2.43.
+  - 'krb5/*:tools.gnu:extra_configure_args=["WARN_CFLAGS=-Wall"]'

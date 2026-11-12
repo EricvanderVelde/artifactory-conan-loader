@@ -320,6 +320,26 @@ more.  A version listed in both lists is resolved and built once.  Keep
 `packages:` above `frozen:`: Renovate updates the first matching line in the
 file.
 
+### Build fixes (`conf:`)
+
+Some packages need an extra Conan setting to build with your toolchain.  List
+those settings under `conf:` instead of changing the profiles in your build
+container. `fetch.py` copies them into `manifest.yml`, and `deploy.py` passes
+each one as `-c:a` to every build, for every profile:
+
+```yaml
+conf:
+  # krb5 1.21.2 is old C that GCC 15's default (C23) rejects.
+  - 'krb5/*:tools.build:cflags=["-std=gnu17"]'
+  # Setting WARN_CFLAGS stops krb5's configure from adding its own -Werror flags.
+  - 'krb5/*:tools.gnu:extra_configure_args=["WARN_CFLAGS=-Wall"]'
+```
+
+Start each line with a package pattern (`krb5/*:`) so it only affects that
+package.  The fix then applies wherever that package appears in a dependency
+graph, including when it isn't a `packages.yml` entry itself.  Quote each line
+as a string.  Remove the fix once a newer recipe version no longer needs it.
+
 ---
 
 ## Checking for newer versions (Renovate)

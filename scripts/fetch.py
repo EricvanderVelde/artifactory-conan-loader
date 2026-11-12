@@ -64,7 +64,7 @@ from provision import (
     CCI_DEFAULT_URL, PROFILES_DIR,
     walk_sources, _iter_git_sources, source_filename,
     conan_option_args, conan_profile_args, find_profile,
-    load_packages_file,
+    load_packages_file, load_build_conf,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -554,6 +554,8 @@ class Fetcher:
         manifest = {
             # The conan-center-index commit these recipes and versions come from.
             "cci": {"url": self.a.cci_url or None, **(self.cci_commit or {})},
+            # packages.yml's conf: list; deploy.py passes each line as -c:a.
+            "conf": load_build_conf(self.a.packages_file) if self.a.packages_file else [],
             "packages": [
                 {"name": n, "version": v, "folder": f, "options": opts,
                  "top_level": (n, v, _opts_key(opts)) in self.top_keys}
