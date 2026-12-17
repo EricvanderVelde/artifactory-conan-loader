@@ -6,8 +6,9 @@ Run on the air-gapped machine after copying the bundle produced by fetch.py.
 Reads the manifest, uploads source tarballs to Artifactory, patches
 conandata.yml files to use Artifactory URLs, exports the recipes, then for
 every packages.yml entry and profile builds the entry's whole dependency
-graph in Conan's build order, one package at a time, uploading each binary
-as soon as it is built — so an interrupted run can simply be started again.
+graph, locked to the versions fetch.py resolved, in Conan's build order,
+one package at a time, uploading each binary as soon as it is built — so an
+interrupted run can simply be started again.
 Optionally builds and runs the test project.
 
 Usage:
@@ -97,8 +98,10 @@ class Deployer:
             (p["name"], p["version"], p["folder"], p.get("options") or {})
             for p in packages
         ]
-        # The packages.yml entries, whose dependency graphs get built.
-        self.top_level = [(p["name"], p["version"], p.get("options") or {})
+        # The packages.yml entries, whose dependency graphs get built, each
+        # with the lockfile fetch.py wrote for it (None from an older fetch.py).
+        self.top_level = [(p["name"], p["version"], p.get("options") or {},
+                           self.bundle_dir / p["lockfile"] if p.get("lockfile") else None)
                           for p in packages if p.get("top_level")]
         # Conan conf lines from packages.yml's conf: list, for every build.
         self.conf_args = [arg for line in data.get("conf") or [] for arg in ("-c:a", line)]
@@ -241,7 +244,7 @@ class Deployer:
                 sys.exit(f"ERROR: conan export {name}/{version} failed:\n{result.stderr.strip()}")
             print(f"  {name}/{version}")
 
-    def build_and_upload(self, name, version, options=None):
+    def build_and_upload(self, name, version, options=None, lockfile=None):
         """Build the dependency graph of one packages.yml entry, one package at a time.
 
         Conan's build order (`conan graph build-order`) lists every binary the
@@ -251,12 +254,20 @@ class Deployer:
         Artifactory doesn't have yet is built and uploaded straight away, so an
         interrupted run (e.g. a CI job timeout) loses at most the package in
         progress: the next run's build order no longer contains it.
+
+        lockfile, fetch.py's lockfile for this entry, fixes every version in
+        the graph to the one fetch.py resolved (and found sources for). It is
+        strict: a requirement it doesn't cover is an error, not resolved anew.
         """
         ref = f"{name}/{version}"
         if options:
             print(f"  Options: {options}")
         common = [*self._profile_args(), "-r", self.a.remote_name,
                   *_extra_conf_args(), *self.conf_args]
+        if lockfile:
+            if not lockfile.exists():
+                sys.exit(f"ERROR: Lockfile not in bundle: {lockfile}\n  Re-run fetch.py.")
+            common.append(f"--lockfile={lockfile}")
 
         items = self._build_order(ref, name, options, common)
         if items is None:
@@ -307,7 +318,13 @@ class Deployer:
                   f"{', '.join(invalid)}")
             return None
         if order is None or result.returncode != 0:
-            sys.exit(f"ERROR: conan graph build-order for {ref} failed:\n{result.stderr.strip()}")
+            hint = ""
+            if "not in lockfile" in result.stderr:
+                hint = ("\n  The graph needs a package fetch.py didn't resolve for it — most likely "
+                        "this profile (or --cppstd) isn't one fetch.py resolved for. Re-run "
+                        "fetch.py with --profile for every profile you deploy with.")
+            sys.exit(f"ERROR: conan graph build-order for {ref} failed:\n"
+                     f"{result.stderr.strip()}{hint}")
         return items
 
     def _upload(self, pref):
@@ -443,14 +460,18 @@ class Deployer:
                          "written by an older fetch.py.\n  Re-run fetch.py to rebuild the bundle.")
             if self.conf_args:
                 print("\nConf from packages.yml (-c:a): " + ", ".join(self.conf_args[1::2]))
+            if not all(lock for *_, lock in self.top_level):
+                print("\nWARNING: manifest.yml names no lockfiles (written by an older fetch.py): "
+                      "versions are resolved again here and may differ from fetch.py's.\n"
+                      "  Re-run fetch.py to rebuild the bundle with lockfiles.")
             print("\n=== Exporting recipes ===")
             self.export_recipes()
             for profile_path in self.profile_paths:
                 self.profile_path = profile_path
                 print(f"\n=== Building with profile: {profile_path} ===")
-                for name, version, options in self.top_level:
+                for name, version, options, lockfile in self.top_level:
                     print(f"\n=== {name}/{version} ===")
-                    self.build_and_upload(name, version, options or None)
+                    self.build_and_upload(name, version, options or None, lockfile)
 
         if self.a.run_tests:
             for profile_path in self.profile_paths:

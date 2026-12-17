@@ -22,6 +22,7 @@ Workflow
    Output:
      bundle/recipes/             — recipe files (conanfile.py, conandata.yml, patches)
      bundle/manifest.yml         — resolved build order with versions and options
+     bundle/locks/               — one Conan lockfile per packages.yml entry
      bundle/download_sources.json — generated data: every URL/checksum to fetch
      bundle/download_sources.py  — generic downloader script (copied verbatim)
 
@@ -125,6 +126,7 @@ class ConanResolver:
 
     def __init__(self, cci_path):
         self._home = tempfile.TemporaryDirectory(prefix="fetch-conan-home-")
+        self.home = Path(self._home.name)
         self.env = {**os.environ, "CONAN_HOME": self._home.name}
         self.lockfile = None
         self._conan("remote", "remove", "conancenter", check=False)
@@ -157,8 +159,12 @@ class ConanResolver:
             args += [f"--requires={name}/{version}", f"--build-requires={name}/{version}"]
         self._conan("lock", "add", *args, f"--lockfile-out={self.lockfile}")
 
-    def graph(self, name, version, options, profile):
-        """Return the nodes of the resolved graph for name/version, keyed by node id."""
+    def graph(self, name, version, options, profile, lockfile_out=None):
+        """Return the nodes of the resolved graph for name/version, keyed by node id.
+
+        With lockfile_out, also write the graph's lockfile there (only the
+        versions this graph uses: pins it doesn't need are left out).
+        """
         cmd = [
             "graph", "info", f"--requires={name}/{version}", "-r", self.REMOTE,
             *conan_profile_args(profile),
@@ -167,7 +173,25 @@ class ConanResolver:
         ]
         if self.lockfile:
             cmd += [f"--lockfile={self.lockfile}", "--lockfile-partial"]
+        if lockfile_out:
+            cmd += [f"--lockfile-out={lockfile_out}", "--lockfile-clean"]
         return json.loads(self._conan(*cmd).stdout)["graph"]["nodes"]
+
+    def merge_locks(self, paths, out):
+        """Merge lockfiles into out, without recipe revisions.
+
+        deploy.py patches conandata.yml (and sometimes conanfile.py) before
+        exporting, which gives every recipe a new revision; a lockfile naming
+        the CCI revisions would reject them. Without revisions the lockfile
+        still fixes every version, and accepts whichever revision is exported.
+        """
+        for path in paths:
+            data = json.loads(path.read_text())
+            for section in ("requires", "build_requires", "python_requires"):
+                if section in data:
+                    data[section] = list(dict.fromkeys(r.split("#", 1)[0] for r in data[section]))
+            path.write_text(json.dumps(data, indent=2))
+        self._conan("lock", "merge", *(f"--lockfile={p}" for p in paths), f"--lockfile-out={out}")
 
 
 def _vendored_tarball(name, version):
@@ -264,6 +288,7 @@ class Fetcher:
         self._copied: set = set()  # (name, folder) recipes refreshed from CCI this run
         # Filled by resolve_packages():
         self.top_keys: set = set()      # entries listed in packages.yml (deploy builds their graphs)
+        self.lockfiles: dict = {}       # top-level key -> its lockfile, relative to output_dir
         # (name, version) -> {(requirer "name/version", requirement as written)},
         # for report_newer_versions()
         self.required_by: dict = {}
@@ -327,9 +352,20 @@ class Fetcher:
         The graphs are merged into one list in dependency order, keyed on
         (name, version, options). Only a top-level entry carries options (the
         ones from packages.yml); every dependency is keyed with none.
+
+        Each entry's graphs (one per profile) are also written to a lockfile
+        of its own under locks/, which deploy.py builds that entry with, so
+        it builds exactly these versions. One lockfile per entry rather than
+        one for the bundle: where a bundle holds two versions of a package,
+        a shared lockfile would resolve every range that allows both to the
+        newer one, whatever the entry's own graph used.
         """
         resolver = ConanResolver(self.cci_path)
         resolver.pin(self.pins)
+        locks_dir = self.output_dir / "locks"
+        if locks_dir.exists():
+            shutil.rmtree(locks_dir)
+        locks_dir.mkdir()
 
         edges: dict = {}               # key -> [dependency keys], in first-seen order
         folders: dict = {}             # key -> explicit recipe folder (top-level refs only)
@@ -345,8 +381,10 @@ class Fetcher:
                              f"version to folder '{config_folder}', and Conan resolves with that.")
                 folders[top_key] = folder
 
+            graph_locks = []
             for profile in self.profiles:
-                nodes = resolver.graph(name, version, options, profile)
+                graph_locks.append(resolver.home / f"graph-{len(graph_locks)}.lock")
+                nodes = resolver.graph(name, version, options, profile, graph_locks[-1])
                 top_ids = {i for i in nodes["0"].get("dependencies", {})
                            if nodes[i]["name"] == name and nodes[i]["context"] == "host"}
                 keys = {nid: top_key if nid in top_ids else (n["name"], str(n["version"]), ())
@@ -374,6 +412,13 @@ class Fetcher:
                 opt_hint = f"  {options}" if options else ""
                 print(f"  {name}/{version}{opt_hint}  [{profile.name}]  →  "
                       f"{len(graph_keys)} packages")
+
+            lock_name, n = f"{name}-{version}.lock", 1
+            while (locks_dir / lock_name).exists():  # same version, other options
+                n += 1
+                lock_name = f"{name}-{version}-{n}.lock"
+            resolver.merge_locks(graph_locks, locks_dir / lock_name)
+            self.lockfiles[top_key] = f"locks/{lock_name}"
 
         for pname, pver in sorted(self.pins.items()):
             other = sorted(v for v in resolved_versions.get(pname, ()) if v != pver)
@@ -556,9 +601,12 @@ class Fetcher:
             "cci": {"url": self.a.cci_url or None, **(self.cci_commit or {})},
             # packages.yml's conf: list; deploy.py passes each line as -c:a.
             "conf": load_build_conf(self.a.packages_file) if self.a.packages_file else [],
+            # A top-level entry also names its lockfile (relative to the bundle).
             "packages": [
                 {"name": n, "version": v, "folder": f, "options": opts,
-                 "top_level": (n, v, _opts_key(opts)) in self.top_keys}
+                 "top_level": (n, v, _opts_key(opts)) in self.top_keys,
+                 **({"lockfile": self.lockfiles[(n, v, _opts_key(opts))]}
+                    if (n, v, _opts_key(opts)) in self.lockfiles else {})}
                 for n, v, f, opts in pkg_list
             ]
         }
@@ -575,6 +623,7 @@ class Fetcher:
         print(f"\n=== Done ===")
         print(f"  Recipes  : {self.recipes_dir}/")
         print(f"  Manifest : {manifest_path}")
+        print(f"  Locks    : {self.output_dir / 'locks'}/")
         print(f"  Data     : {data_path}")
         print(f"  Script   : {script_path}")
         print(f"\nNext steps:")

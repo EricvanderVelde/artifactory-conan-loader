@@ -119,6 +119,7 @@ What the script produces in `bundle/`:
 |---|---|
 | `recipes/` | Recipe files copied from CCI (original upstream URLs — no Artifactory baked in) |
 | `manifest.yml` | Resolved build order: package names, versions, folders, options |
+| `locks/` | One Conan lockfile per `packages.yml` entry: the versions of its whole graph |
 | `download_sources.json` | **Generated data** — every URL/checksum (or git ref) to fetch |
 | `download_sources.py` | Generic downloader script (copied verbatim, not generated) — reads the JSON above |
 
@@ -163,6 +164,16 @@ excludes it.
 python3 scripts/fetch.py --packages-file packages.yml \
     --cci-path ~/cci --pin openssl=3.4.1
 ```
+
+Each entry's resolved graph (merged over all profiles) is saved as a
+lockfile under `bundle/locks/`, which `deploy.py` builds that entry with —
+so deploy builds exactly the versions resolved here, including pins, rather
+than resolving version ranges again against whatever its Conan cache holds.
+There is one lockfile per entry, not one for the bundle: with two versions of
+a package in the bundle (say a `frozen:` `zlib/1.3.1` and a newer one another
+graph needs), a shared lockfile would resolve every range that allows both
+to the newer one.  The lockfiles hold versions only, no recipe revisions,
+because `deploy.py` patches the recipes and so changes their revisions.
 
 ---
 
@@ -209,7 +220,8 @@ What the script does:
    Artifactory URLs.
 4. Exports every bundled recipe (`conan export`) to the local Conan cache.
 5. For each profile and each `packages.yml` entry, builds that entry's whole
-   dependency graph, one package at a time:
+   dependency graph, one package at a time, locked to the versions `fetch.py`
+   resolved (`--lockfile=bundle/locks/<entry>.lock`):
    - `conan graph build-order --build=missing -r <remote>` lists every binary
      the graph needs, dependencies first, with the exact arguments to build
      each one — including dependencies whose options a consumer changes
@@ -220,6 +232,13 @@ What the script does:
      arguments) and **uploaded straight away**.
    - Binaries that are only in the local Conan cache are uploaded too; anything
      Artifactory already has is skipped.
+
+The lockfiles are strict: if a graph needs a package that `fetch.py` didn't
+resolve for it, deploy stops instead of picking a version itself.  That
+happens when you deploy with a profile (or `--cppstd`) that `fetch.py` didn't
+resolve for — re-run `fetch.py` with every profile you deploy with.  A bundle
+from an older `fetch.py` has no lockfiles; deploy then warns and resolves
+versions itself, as before.
 
 Artifactory ends up with exactly the binaries the `packages.yml` entries
 need, per profile.  A dependency is only built with the options its
